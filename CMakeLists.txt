@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(history_assistant VERSION 0.1.0 LANGUAGES CXX)
+project(history_assistant VERSION 0.2.0 LANGUAGES CXX)
 
 if (NOT WIN32)
     message(FATAL_ERROR "history-assistant currently supports Windows only")
@@ -131,39 +131,39 @@ target_link_libraries(flow_core PUBLIC
 # The checked-in policy lets a normal clone build without shipping or parsing
 # the mini-program source. Re-generation remains available as an explicit,
 # auditable developer action and still reads appservice.app.js directly.
-set(HISTORY_TARGET_CSV
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/普通模式千秋万代50%组合_不含国策.csv"
-        CACHE FILEPATH "323 ordinary-mode 50 percent target lineups")
+set(HISTORY_TARGET_DATA
+        "${CMAKE_CURRENT_SOURCE_DIR}/data/ordinary_mode_targets.csv.gz"
+        CACHE FILEPATH "Compressed complete ordinary-mode target lineups")
 set(HISTORY_PREBUILT_STRATEGY
         "${CMAKE_CURRENT_SOURCE_DIR}/data/strategy_policy.json"
         CACHE FILEPATH "Checked-in ordinary-mode strategy policy")
 set(HISTORY_APPSERVICE_SOURCE "" CACHE FILEPATH
         "Unpacked mini-program appservice.app.js, required only for regeneration")
 option(HISTORY_REGENERATE_STRATEGY
-        "Regenerate strategy_policy.json from appservice.app.js and the target CSV" OFF)
+        "Regenerate strategy_policy.json with Python from appservice.app.js and target data" OFF)
 
 if (HISTORY_REGENERATE_STRATEGY)
     if (NOT EXISTS "${HISTORY_APPSERVICE_SOURCE}")
         message(FATAL_ERROR
                 "HISTORY_REGENERATE_STRATEGY=ON requires HISTORY_APPSERVICE_SOURCE")
     endif()
-    if (NOT EXISTS "${HISTORY_TARGET_CSV}")
-        message(FATAL_ERROR "Target CSV not found: ${HISTORY_TARGET_CSV}")
+    if (NOT EXISTS "${HISTORY_TARGET_DATA}")
+        message(FATAL_ERROR "Target data not found: ${HISTORY_TARGET_DATA}")
     endif()
-    find_program(NODE_EXECUTABLE NAMES node REQUIRED)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(HISTORY_STRATEGY_JSON
             "${CMAKE_CURRENT_BINARY_DIR}/generated/strategy_policy.json")
     add_custom_command(
             OUTPUT "${HISTORY_STRATEGY_JSON}"
-            COMMAND "${NODE_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_strategy.mjs"
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/strategy.py" generate
                     --source "${HISTORY_APPSERVICE_SOURCE}"
-                    --targets "${HISTORY_TARGET_CSV}"
+                    --targets "${HISTORY_TARGET_DATA}"
                     --out "${HISTORY_STRATEGY_JSON}"
             DEPENDS
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_strategy.mjs"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/strategy.py"
                     "${HISTORY_APPSERVICE_SOURCE}"
-                    "${HISTORY_TARGET_CSV}"
+                    "${HISTORY_TARGET_DATA}"
             COMMENT "Regenerating ordinary-mode strategy from appservice.app.js"
             VERBATIM)
 else()

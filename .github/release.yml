@@ -34,4 +34,4 @@ changelog:
 
     下载 `history-assistant-*-windows-x64.zip`，校验同名 `.sha256` 后解压运行 `history_ui.exe`。
 
-    本项目仅支持普通模式；50% 表示凑齐目标阵容后的单次结算概率。
+    本项目仅支持普通模式；Level 0/1/2 分别覆盖 50%、50%/10%、50%/10%/3% 目标。

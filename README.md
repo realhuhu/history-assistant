@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/realhuhu/history-assistant?display_name=tag)](https://github.com/realhuhu/history-assistant/releases/latest)
 [![License](https://img.shields.io/github/license/realhuhu/history-assistant)](LICENSE)
 
-一个面向 Windows 的非官方研究与自动化项目，用 OCR 识别微信小程序“历史大乱斗”，并按普通模式下全部 **323 套 50%「千秋万代」阵容**选择人物。项目只处理普通模式，不包含晋升、主题或其他模式。
+一个面向 Windows 的非官方研究与自动化项目，用 OCR 识别微信小程序“历史大乱斗”，并按普通模式下 **366,361 套可能触发「千秋万代」的阵容**选择人物。项目只处理普通模式，不包含晋升、主题或其他模式。
 
 本项目不隶属于微信或游戏作者，也不包含小程序源码、图片和其他游戏资源。请遵守游戏规则、平台条款与当地法律；自动化结果不作保证。
 
@@ -14,9 +14,11 @@
 
 - 识别唯一的 `WeChatAppEx / 历史大乱斗 / Chrome_RenderWidgetHostHWND` 窗口。
 - 使用 `PrintWindow` 截图、RapidOCR 识别文本和文本框，再发送窗口消息点击、滚动与拖动。
-- 按完整策略判断选人、只转阵营、只转笔画或放弃本局，目标限定为 323 套 50% 阵容。
+- 支持三级目标：仅 50%、50% 或 10%、全部可能触发千秋万代的 50%/10%/3% 阵容。
+- 按成功概率加权的兼容阵容数量判断选人、只转阵营、只转笔画或放弃本局。
 - OCR 对生僻字误识别提供保守纠错：只有当前阵营/笔画候选池中存在唯一最近人物时才点击。
-- 提供只有“开始”“结束”和日志区的 `history_ui.exe`，以及适合脚本运行的 `auto_history.exe`。
+- 每个完整结算页面都会截图保存到 `output/`；命令行 `--loop` 可在命中千秋万代后继续无限运行。
+- 提供仍只有“开始”“结束”和日志区的 `history_ui.exe`，以及适合脚本运行的 `auto_history.exe`；两者都支持 `--level`。
 
 ## 运行演示
 
@@ -104,13 +106,24 @@
 | 李世民 | 魏征 | 岳飞 | 吕尚 | 项羽 | 诸葛亮 | 直言敢谏 | 88.10 | 99.9 |
 | 李世民 | 管仲 | 岳飞 | 吕尚 | 项羽 | 诸葛亮 | 无 | 88.06 | 99.9 |
 
+三级策略使用同一份完整穷举数据，目标集合逐级累加：
+
+| Level | 接受的千秋万代概率档 | 目标阵容数 |
+| ---: | --- | ---: |
+| 0 | 50% | 323 |
+| 1 | 50%、10% | 15,116 |
+| 2 | 50%、10%、3% | 366,361 |
+
+Level 越高越容易完成一套可结算阵容，但单套阵容触发“千秋万代”的概率下限也会从 50% 降到 3%。策略在同一 Level 内按最终成功概率加权，优先保留成功概率总量更高的后续阵容。
+
 ## 数据来源与可复现性
 
 组合与人物候选字典均由解包后的 `appservice.app.js` 解析和计算，生成器不会读取 `data/heroes.json`。仓库不分发原始 `appservice.app.js`，只保留以下派生结果：
 
 - [data/普通模式千秋万代50%组合_不含国策.csv](data/普通模式千秋万代50%组合_不含国策.csv)：供人阅读和分析的 323 套阵容。
-- [data/strategy_policy.json](data/strategy_policy.json)：程序直接加载的完整决策表与 OCR 候选字典。
-- [tools/generate_strategy.mjs](tools/generate_strategy.mjs)：从用户自行取得的 `appservice.app.js` 重新生成策略。
+- [data/ordinary_mode_targets.csv.gz](data/ordinary_mode_targets.csv.gz)：366,361 套完整穷举结果的确定性压缩数据。
+- [data/strategy_policy.json](data/strategy_policy.json)：程序直接加载的三级紧凑目标索引与 OCR 候选字典。
+- [tools/strategy.py](tools/strategy.py)：使用 Python 标准库生成并校验策略；直接解析用户自行取得的 `appservice.app.js`，不读取 `heroes.json`。
 
 数据文件的来源哈希、结构和生成假设记录在 [data/README.md](data/README.md)。游戏更新后数据可能失效，应使用新版源码重新审计，而不是继续信任旧策略。
 
@@ -118,8 +131,10 @@
 
 1. 在微信中打开“历史大乱斗”并停留在可以看到“普通模式”的页面。
 2. 保持小程序窗口未最小化，并与助手位于当前 Windows 虚拟桌面；窗口可以被同一桌面的其他窗口遮挡。
-3. 运行 `history_ui.exe`，点击“开始”。点击“结束”会在当前安全步骤完成后停止。
+3. 运行 `history_ui.exe`（默认 Level 0）后点击“开始”。也可用 `history_ui.exe --level 1` 指定级别，或用 `history_ui.exe --level 2 --loop` 持续运行；点击“结束”会在当前安全步骤完成后停止。
 4. 命中“千秋万代”后程序停留在结果页，不再继续下一局。
+
+每个完整结算页面都会保存到程序目录下的 `output/`。策略主动放弃、窗口/OCR失败或用户安全停止不属于完整结算，不会混入该目录。
 
 自动化不会移动物理鼠标或主动切换前台窗口。为领取第二次重转，它只会关闭本次操作后新出现且标题严格等于“微信发送给”的窗口，不选择联系人、不发送消息。
 
@@ -127,11 +142,14 @@
 
 ```powershell
 auto_history.exe
-auto_history.exe --max-games 20
-auto_history.exe --max-games 20 --artifacts .\logs
-auto_history.exe --validate-data
+auto_history.exe --level 1 --max-games 20
+auto_history.exe --level 2 --loop
+auto_history.exe --level 2 --loop --output .\output --artifacts .\logs
+auto_history.exe --validate-data --level 0
 auto_history.exe --help
 ```
+
+`--loop` 只改变成功后的行为：未开启时命中“千秋万代”即保留结果并退出；开启后保存截图并点击“再战一局”，持续运行到用户停止或达到 `--max-games`。未命中的完整对局无论是否开启该参数都会继续下一局。
 
 默认日志只显示当前局数、每次抽签识别出的阵营/笔画、已有阵容、剩余重转、是否继续和原因。添加 `--verbose` 可输出逐动作 JSON 诊断。
 
@@ -146,7 +164,7 @@ auto_history.exe --help
 - OpenCV **4.10.0**；推荐官方 Windows 包中的 `opencv_world4100`，也兼容模块化 4100 构建，项目明确拒绝混用 4.12 等其他版本
 - [RapidAI/RapidOCR](https://github.com/RapidAI/RapidOCR) 的 C++/ONNX Runtime 封装源码和模型已内置并静态编译；封装来源为 [realhuhu/rapidOcr](https://github.com/realhuhu/rapidOcr)
 - ONNX Runtime 1.20.x Windows x64
-- Node.js 18+，仅在重新生成策略时需要
+- Python 3.9+，仅在校验或重新生成策略时需要；生成器不依赖第三方包
 
 推荐通过环境变量提供依赖目录：
 
@@ -171,13 +189,15 @@ cmake -S . -B build-regenerate -G 'Visual Studio 16 2019' -A x64 `
   -DHISTORY_APPSERVICE_SOURCE='C:\path\to\appservice.app.js'
 
 cmake --build build-regenerate --config Release --target history_ui --parallel
-node tools\generate_strategy.mjs `
+python tools\strategy.py generate `
   --source 'C:\path\to\appservice.app.js' `
-  --targets 'data\普通模式千秋万代50%组合_不含国策.csv' `
+  --targets 'data\ordinary_mode_targets.csv.gz' `
   --out 'strategy_policy.json'
+
+python tools\strategy.py validate
 ```
 
-生成过程直接解析 `appservice.app.js` 内嵌的运行时人物与阵营模块，并用 323 套目标阵容做动态规划。它只允许“选人、只转阵营、只转笔画、重新开始”，不会生成界面不存在的整轮重转动作。
+生成过程直接解析 `appservice.app.js` 内嵌的运行时人物与阵营模块，将完整穷举数据编码为人物索引，并记录三个 Level 的概率档与数量。运行时只允许“选人、只转阵营、只转笔画、重新开始”，不会生成界面不存在的整轮重转动作。
 
 ## 项目结构
 
@@ -188,8 +208,9 @@ src/ui/                  简洁图形界面
 src/third_party/rapidocr 内置 RapidOCR C++ 封装源码
 src/auto_history.cpp     命令行入口
 src/history_ui.cpp       图形界面入口
-data/                    323 套组合与预生成策略
-tools/generate_strategy.mjs
+data/                    完整压缩目标、323 套可读 CSV 与预生成策略
+tools/strategy.py        Python 策略生成与校验入口
+tools/*.ps1              CI 依赖准备与 Release 打包
 ```
 
 本地测试、调试入口、IDE 状态、构建产物、截图和运行日志均由 `.gitignore` 排除，不属于公开源码交付。
@@ -199,8 +220,8 @@ tools/generate_strategy.mjs
 - 不支持小程序窗口最小化后的无效截图，也不适配切换到其他 Windows 虚拟桌面后继续运行。
 - OCR 和页面状态依赖当前游戏文案与布局；游戏更新可能导致误识别或安全停止。
 - 分享奖励是否到账由小程序决定，项目不绕过服务端限制。
-- 预生成策略的精确动态规划估计为平均约 260,237 次转盘结果才出现一次实际“千秋万代”；实际次数可能大幅波动。
-- 50% 阵容集合是特定 `appservice.app.js` 版本的派生研究数据，不承诺长期有效。
+- v0.2.0 使用“最终成功概率加权的兼容目标数量”作运行时决策指标；它能处理 36 万套目标，但不宣称是全局数学最优策略。
+- 三档阵容集合是特定 `appservice.app.js` 版本的派生研究数据，不承诺长期有效。
 
 ## 贡献与许可
 

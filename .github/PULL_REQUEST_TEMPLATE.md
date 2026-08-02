@@ -4,7 +4,7 @@
 
 ## 验证
 
-- [ ] `node tools/validate_data.mjs`
+- [ ] `python tools/strategy.py validate`
 - [ ] Release 配置能够编译 `auto_history` 与 `history_ui`
 - [ ] `auto_history.exe --validate-data`
 - [ ] 未引入 OpenCV 4.10 以外的运行库

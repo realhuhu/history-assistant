@@ -71,7 +71,11 @@ $manifest = [ordered]@{
     version = $Version
     platform = 'windows-x64'
     mode = 'normal'
-    targetLineups = 323
+    targetLevels = [ordered]@{
+        level0 = 323
+        level1 = 15116
+        level2 = 366361
+    }
     rapidOcr = 'statically linked'
     openCv = '4.10.0'
     onnxRuntime = '1.20.1'

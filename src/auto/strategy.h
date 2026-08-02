@@ -5,6 +5,10 @@
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
+#include <QVector>
+
+#include <array>
+#include <vector>
 
 namespace history {
 
@@ -25,36 +29,46 @@ struct Decision {
 
 class Strategy {
 public:
-    bool load(const QString &path, QString *error = nullptr);
+    bool load(const QString &path, int level = 0, QString *error = nullptr);
 
     bool isLoaded() const;
     Decision decide(const QStringList &lineup, int tokensRemaining,
                     const QString &faction, int stroke) const;
     bool isTargetLineup(const QStringList &lineup) const;
-    QString stateKey(const QStringList &lineup) const;
 
     QStringList positions() const;
     QStringList factions() const;
     QString strokeText(int stroke) const;
     QStringList bucketHeroes(const QString &faction, int stroke) const;
+    int level() const;
     int targetCount() const;
-    int policyStateCount() const;
-    double expectedWheelsPerActualSuccess() const;
+    QString targetDescription() const;
     QJsonObject metadata() const;
 
 private:
-    static QString lookupKey(const QString &state, int tokens, const QString &bucket);
+    struct Hero {
+        QString name;
+        int faction = -1;
+        int stroke = 0;
+    };
+
+    struct Target {
+        std::array<int, 6> heroes{};
+        int probabilityPercent = 0;
+    };
+
+    bool lineupIds(const QStringList &lineup, std::array<int, 6> *ids) const;
 
     bool loaded_ = false;
+    int level_ = 0;
     QStringList positions_;
     QStringList factions_;
     QHash<int, QString> strokeText_;
     QHash<QString, QStringList> bucketHeroes_;
-    QHash<QString, Decision> decisions_;
-    QHash<QString, bool> targetStates_;
-    int targetCount_ = 0;
-    int policyStateCount_ = 0;
-    double expectedWheelsPerActualSuccess_ = 0;
+    QHash<QString, int> heroIds_;
+    QVector<Hero> heroes_;
+    QVector<Target> targets_;
+    std::vector<std::array<int, 6>> targetKeys_;
     QJsonObject metadata_;
 };
 

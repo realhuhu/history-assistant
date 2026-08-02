@@ -19,9 +19,11 @@ namespace history {
 struct AutomationOptions {
     QString modelsDirectory;
     QString artifactsDirectory;
+    QString outputDirectory;
     int maxGames = 0;
     bool manualWindowFallback = true;
     bool verbose = false;
+    bool continueAfterSuccess = false;
     std::function<void(const QString &)> logSink;
 };
 
@@ -29,6 +31,8 @@ struct AutomationResult {
     bool ok = false;
     bool achieved = false;
     int gamesStarted = 0;
+    int gamesCompleted = 0;
+    int successes = 0;
     QString error;
 };
 
@@ -95,6 +99,8 @@ private:
     void emitConciseEvent(const QString &event, const QJsonObject &details) const;
     void writeOutput(const QString &text) const;
     void writeError(const QString &text) const;
+    bool saveCompletedGame(const Snapshot &snapshot, const QString &grade, QString *error) const;
+    QString resultGrade(const Snapshot &snapshot) const;
     void saveFailure(const QString &reason, const Snapshot *snapshot = nullptr) const;
 
     const Strategy &strategy_;
@@ -108,6 +114,8 @@ private:
     int rerollsUsed_ = 0;
     bool shareUsed_ = false;
     int gamesStarted_ = 0;
+    int gamesCompleted_ = 0;
+    int successes_ = 0;
     QHash<QString, QPoint> rememberedPoints_;
     std::atomic_bool stopRequested_{false};
 };

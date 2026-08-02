@@ -16,7 +16,8 @@ class QThread;
 
 class HistoryWindow final : public QWidget {
 public:
-    explicit HistoryWindow(QWidget *parent = nullptr);
+    explicit HistoryWindow(int level = 0, bool continueAfterSuccess = false,
+                           QWidget *parent = nullptr);
     ~HistoryWindow() override;
 
 protected:
@@ -37,6 +38,8 @@ private:
     std::shared_ptr<history::Controller> controller_;
     std::atomic_bool stopPending_{false};
     bool closePending_ = false;
+    int level_ = 0;
+    bool continueAfterSuccess_ = false;
 };
 
 #endif // HISTORY_UI_HISTORY_WINDOW_H

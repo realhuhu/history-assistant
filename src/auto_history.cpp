@@ -69,18 +69,33 @@ int main(int argc, char *argv[]) {
     if (arguments.contains("--help")) {
         emitJson({
                 {"ok", true}, {"command", "help"},
-                {"usage", "auto_history.exe [--strategy path] [--models dir] [--artifacts dir] [--max-games n] [--no-pick] [--verbose]"},
-                {"validation", "auto_history.exe --validate-data"}
+                {"usage", "auto_history.exe [--level 0|1|2] [--loop] [--output dir] [--strategy path] [--models dir] [--artifacts dir] [--max-games n] [--no-pick] [--verbose]"},
+                {"levels", QJsonObject{{"0", "仅50%"}, {"1", "50%或10%"}, {"2", "50%/10%/3%"}}},
+                {"validation", "auto_history.exe --validate-data [--level 0|1|2]"}
         });
         return 0;
     }
 
     const QString strategyPath = valueOption(arguments, "strategy", QDir(appDirectory).filePath("strategy_policy.json"));
-    history::Strategy strategy;
     QString error;
-    if (!strategy.load(strategyPath, &error)) return fail(5, error);
+    int level = 0;
+    if (!intOption(arguments, "level", &level, &error) || level > 2) {
+        return fail(1, error.isEmpty() ? "参数 --level 必须是 0、1 或 2" : error);
+    }
+    history::Strategy strategy;
+    if (!strategy.load(strategyPath, level, &error)) return fail(5, error);
     if (arguments.contains("--validate-data")) {
         QJsonObject output = strategy.metadata();
+        QStringList emptyLineup;
+        for (int position = 0; position < 6; ++position) emptyLineup.append(QString());
+        const history::Decision sample = strategy.decide(
+                emptyLineup, 2, strategy.factions().first(), 1);
+        output.insert("sampleDecision", QJsonObject{
+                {"bucket", strategy.factions().first() + "#1"},
+                {"action", history::decisionTypeName(sample.type)},
+                {"hero", sample.hero}, {"position", sample.positionName},
+                {"remainingTargets", sample.remainingTargets}
+        });
         output.insert("ok", true);
         output.insert("command", "validate-data");
         output.insert("strategyPath", QDir::toNativeSeparators(strategyPath));
@@ -91,8 +106,10 @@ int main(int argc, char *argv[]) {
     history::AutomationOptions options;
     options.modelsDirectory = valueOption(arguments, "models", QDir(appDirectory).filePath("models"));
     options.artifactsDirectory = valueOption(arguments, "artifacts", QDir(appDirectory).filePath("logs"));
+    options.outputDirectory = valueOption(arguments, "output", QDir(appDirectory).filePath("output"));
     options.manualWindowFallback = !arguments.contains("--no-pick");
     options.verbose = arguments.contains("--verbose");
+    options.continueAfterSuccess = arguments.contains("--loop");
     if (!intOption(arguments, "max-games", &options.maxGames, &error)) return fail(1, error);
 
     history::Controller controller(strategy, options);
@@ -106,14 +123,19 @@ int main(int argc, char *argv[]) {
     if (options.verbose) {
         emitJson({
                 {"ok", result.ok}, {"achieved", result.achieved},
-                {"gamesStarted", result.gamesStarted}, {"error", result.error}
+                {"gamesStarted", result.gamesStarted}, {"gamesCompleted", result.gamesCompleted},
+                {"successes", result.successes}, {"level", level},
+                {"loop", options.continueAfterSuccess}, {"error", result.error}
         });
     } else {
-        const QString summary = result.achieved
-                                ? QString("任务结束：已获得千秋万代，共开始 %1 局。\n").arg(result.gamesStarted)
+        const QString summary = result.ok && result.achieved && !options.continueAfterSuccess
+                                ? QString("任务结束：已获得千秋万代，共开始 %1 局；结算截图 %2 张。\n")
+                                  .arg(result.gamesStarted).arg(result.gamesCompleted)
                                 : result.ok
-                                  ? QString("任务结束：已达到局数上限，共开始 %1 局。\n").arg(result.gamesStarted)
-                                  : QString("任务停止：%1\n").arg(result.error);
+                                  ? QString("任务结束：共开始 %1 局，完整结算 %2 局，千秋万代 %3 次。\n")
+                                    .arg(result.gamesStarted).arg(result.gamesCompleted).arg(result.successes)
+                                  : QString("任务停止：%1；完整结算 %2 局，千秋万代 %3 次。\n")
+                                    .arg(result.error).arg(result.gamesCompleted).arg(result.successes);
         const QByteArray output = summary.toUtf8();
         fwrite(output.constData(), 1, static_cast<size_t>(output.size()), stdout);
         fflush(stdout);

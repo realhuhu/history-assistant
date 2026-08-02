@@ -36,6 +36,7 @@ cmake_install.cmake
 # Runtime diagnostics and captures
 /logs/
 /artifacts/
+/output/
 capture*.png
 ocr*.json
 ocr-*.png
@@ -47,6 +48,8 @@ scroll-*.png
 /src/flow_debug.cpp
 
 # OS noise
+__pycache__/
+*.py[cod]
 Thumbs.db
 Desktop.ini
 .DS_Store

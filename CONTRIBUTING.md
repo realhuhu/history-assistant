@@ -10,7 +10,7 @@
 - 新增点击动作必须由前后 OCR 状态变化验证；不使用 `SetCursorPos`、`mouse_event`、`SendInput` 或强杀微信进程。
 - 分享弹窗只能在标题严格匹配且确认是本次新建窗口时关闭；不得选择联系人或实际发送。
 - 策略数据必须由 `appservice.app.js` 生成，不得改为读取 `data/heroes.json`。
-- 修改组合或策略后，应校验 323 套阵容均唯一、六个位置无空值、概率均为 50%，并运行 `auto_history.exe --validate-data`。
+- 修改组合或策略后，应运行 `python tools/strategy.py validate`，并分别执行 `auto_history.exe --validate-data --level 0|1|2`，确认累计目标数为 323、15,116、366,361。
 
 ## 提交内容
 

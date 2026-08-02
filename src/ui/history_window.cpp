@@ -17,8 +17,10 @@
 
 #include <utility>
 
-HistoryWindow::HistoryWindow(QWidget *parent) : QWidget(parent) {
-    setWindowTitle("历史大乱斗助手");
+HistoryWindow::HistoryWindow(int level, bool continueAfterSuccess, QWidget *parent)
+    : QWidget(parent), level_(level), continueAfterSuccess_(continueAfterSuccess) {
+    setWindowTitle(QString("历史大乱斗助手 - Level %1%2")
+                           .arg(level_).arg(continueAfterSuccess_ ? " - 循环" : ""));
     resize(640, 440);
 
     startButton_ = new QPushButton("开始", this);
@@ -54,7 +56,8 @@ void HistoryWindow::startAutomation() {
     stopPending_ = false;
     startButton_->setEnabled(false);
     stopButton_->setEnabled(true);
-    appendLog("开始运行。");
+    appendLog(QString("开始运行：Level %1%2。")
+                      .arg(level_).arg(continueAfterSuccess_ ? "，无限循环" : ""));
 
     const auto result = std::make_shared<history::AutomationResult>();
     workerThread_ = QThread::create([this, result] {
@@ -62,7 +65,7 @@ void HistoryWindow::startAutomation() {
         history::Strategy strategy;
         QString error;
         const QString strategyPath = QDir(appDirectory).filePath("strategy_policy.json");
-        if (!strategy.load(strategyPath, &error)) {
+        if (!strategy.load(strategyPath, level_, &error)) {
             postLog("启动失败：" + error);
             result->error = error;
             return;
@@ -71,7 +74,9 @@ void HistoryWindow::startAutomation() {
         history::AutomationOptions options;
         options.modelsDirectory = QDir(appDirectory).filePath("models");
         options.artifactsDirectory = QDir(appDirectory).filePath("logs");
+        options.outputDirectory = QDir(appDirectory).filePath("output");
         options.manualWindowFallback = false;
+        options.continueAfterSuccess = continueAfterSuccess_;
         options.logSink = [this](const QString &text) { postLog(text); };
 
         auto controller = std::make_shared<history::Controller>(strategy, std::move(options));
@@ -122,14 +127,17 @@ void HistoryWindow::automationFinished(const history::AutomationResult &result) 
     stopButton_->setEnabled(false);
     stopPending_ = false;
 
-    if (result.achieved) {
-        appendLog(QString("任务结束：已获得千秋万代，共开始 %1 局。").arg(result.gamesStarted));
+    if (result.error == "收到停止请求") {
+        appendLog(QString("任务已停止：完整结算 %1 局，千秋万代 %2 次。")
+                          .arg(result.gamesCompleted).arg(result.successes));
+    } else if (!result.ok && !result.error.isEmpty()) {
+        appendLog(QString("任务停止：%1；完整结算 %2 局，千秋万代 %3 次。")
+                          .arg(result.error).arg(result.gamesCompleted).arg(result.successes));
+    } else if (result.achieved) {
+        appendLog(QString("任务结束：已获得千秋万代，共开始 %1 局；结算截图 %2 张。")
+                          .arg(result.gamesStarted).arg(result.gamesCompleted));
     } else if (result.ok) {
         appendLog(QString("任务结束，共开始 %1 局。").arg(result.gamesStarted));
-    } else if (result.error == "收到停止请求") {
-        appendLog("任务已停止。");
-    } else if (!result.error.isEmpty()) {
-        appendLog("任务停止：" + result.error);
     }
 
     if (closePending_) close();

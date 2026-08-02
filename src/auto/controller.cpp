@@ -819,7 +819,11 @@ Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *err
 
 bool Controller::validateTarget(QString *error) const {
     if (strategy_.isTargetLineup(slots_)) return true;
-    if (error) *error = "六人阵容不在323套50%目标中：" + slots_.join(" / ");
+    if (error) {
+        *error = QString("六人阵容不在 level %1 的 %2 套“%3”目标中：%4")
+                .arg(strategy_.level()).arg(strategy_.targetCount())
+                .arg(strategy_.targetDescription(), slots_.join(" / "));
+    }
     return false;
 }
 
@@ -843,6 +847,9 @@ AutomationResult Controller::run() {
         if (options_.maxGames > 0 && gamesStarted_ >= options_.maxGames) {
             result.ok = true;
             result.gamesStarted = gamesStarted_;
+            result.gamesCompleted = gamesCompleted_;
+            result.successes = successes_;
+            result.achieved = successes_ > 0;
             emitEvent("max_games_reached", {{"games", gamesStarted_}});
             return result;
         }
@@ -865,23 +872,60 @@ AutomationResult Controller::run() {
         if (outcome == GameOutcome::Fatal) {
             result.error = error;
             result.gamesStarted = gamesStarted_;
+            result.gamesCompleted = gamesCompleted_;
+            result.successes = successes_;
+            result.achieved = successes_ > 0;
             saveFailure(error, &current);
             return result;
         }
         if (outcome == GameOutcome::Restarted) continue;
 
-        if (contains(current, "千秋万代")) {
+        const QString grade = resultGrade(current);
+        if (!saveCompletedGame(current, grade, &error)) {
+            result.error = error;
+            result.gamesStarted = gamesStarted_;
+            result.gamesCompleted = gamesCompleted_;
+            result.successes = successes_;
+            result.achieved = successes_ > 0;
+            saveFailure(error, &current);
+            return result;
+        }
+        ++gamesCompleted_;
+        const bool achieved = contains(current, "千秋万代");
+        if (achieved) ++successes_;
+        emitEvent("result_saved", {{"game", gamesStarted_}, {"grade", grade},
+                                    {"successes", successes_},
+                                    {"outputDirectory", options_.outputDirectory}});
+        if (achieved && !options_.continueAfterSuccess) {
             result.ok = true;
             result.achieved = true;
             result.gamesStarted = gamesStarted_;
+            result.gamesCompleted = gamesCompleted_;
+            result.successes = successes_;
             emitEvent("success", {{"grade", "千秋万代"}, {"games", gamesStarted_},
                                    {"slots", slotsJson(slots_)}});
             return result;
         }
-        emitEvent("result_retry", {{"games", gamesStarted_}, {"slots", slotsJson(slots_)}});
+        if (options_.maxGames > 0 && gamesStarted_ >= options_.maxGames) {
+            result.ok = true;
+            result.achieved = successes_ > 0;
+            result.gamesStarted = gamesStarted_;
+            result.gamesCompleted = gamesCompleted_;
+            result.successes = successes_;
+            emitEvent("max_games_reached", {{"games", gamesStarted_},
+                                             {"completed", gamesCompleted_},
+                                             {"successes", successes_}});
+            return result;
+        }
+        emitEvent("result_retry", {{"games", gamesStarted_}, {"grade", grade},
+                                    {"achieved", achieved}, {"loop", options_.continueAfterSuccess},
+                                    {"slots", slotsJson(slots_)}});
         if (!playAgain(&current, &error)) {
             result.error = error;
             result.gamesStarted = gamesStarted_;
+            result.gamesCompleted = gamesCompleted_;
+            result.successes = successes_;
+            result.achieved = successes_ > 0;
             saveFailure(error, &current);
             return result;
         }
@@ -889,6 +933,9 @@ AutomationResult Controller::run() {
     }
     result.error = "收到停止请求";
     result.gamesStarted = gamesStarted_;
+    result.gamesCompleted = gamesCompleted_;
+    result.successes = successes_;
+    result.achieved = successes_ > 0;
     saveFailure(result.error, &current);
     return result;
 }
@@ -933,9 +980,9 @@ void Controller::emitConciseEvent(const QString &event, const QJsonObject &detai
         QString reason;
         bool shouldContinue = action != "restart";
         if (action == "pick") {
-            reason = QString("识别到目标人物“%1”，放入%2后仍兼容 %3 套50%目标阵容。")
+            reason = QString("识别到目标人物“%1”，放入%2后仍兼容 %3 套 level %4 目标阵容。")
                     .arg(details.value("hero").toString(), details.value("position").toString())
-                    .arg(details.value("remainingTargets").toInt());
+                    .arg(details.value("remainingTargets").toInt()).arg(strategy_.level());
         } else if (action == "faction") {
             reason = "当前盘面不宜直接选人；只转阵营的策略收益最高，消耗一次重转继续。";
         } else if (action == "stroke") {
@@ -955,8 +1002,15 @@ void Controller::emitConciseEvent(const QString &event, const QJsonObject &detai
         output = QString("OCR未能可靠确认目标人物“%1”，放弃当前局并重新开始；任务继续运行。\n")
                 .arg(details.value("hero").toString());
     } else if (event == "result_retry") {
-        output = QString("[第 %1 局结算] 是否继续：是；原因：结果不是“千秋万代”，开始下一局。\n")
-                .arg(details.value("games").toInt());
+        const bool achieved = details.value("achieved").toBool();
+        output = QString("[第 %1 局结算] 是否继续：是；原因：%2\n")
+                .arg(details.value("games").toInt())
+                .arg(achieved ? "已开启无限循环，命中“千秋万代”后仍开始下一局。"
+                              : "结果不是“千秋万代”，开始下一局。");
+    } else if (event == "result_saved") {
+        output = QString("结算截图：第 %1 局“%2”已保存到 %3。\n")
+                .arg(details.value("game").toInt())
+                .arg(details.value("grade").toString(), details.value("outputDirectory").toString());
     } else if (event == "success") {
         output = QString("[第 %1 局结算] 是否继续：否；原因：已识别到“千秋万代”，保留结果页面。\n")
                 .arg(details.value("games").toInt());
@@ -983,6 +1037,38 @@ void Controller::writeError(const QString &text) const {
     const QByteArray bytes = text.toUtf8();
     fwrite(bytes.constData(), 1, static_cast<size_t>(bytes.size()), stderr);
     fflush(stderr);
+}
+
+QString Controller::resultGrade(const Snapshot &snapshot) const {
+    static const QStringList grades{
+            "千秋万代", "一统天下", "问鼎中原", "半壁江山", "一方诸侯",
+            "据地称雄", "偏安一隅", "霸业未成", "昙花一现"
+    };
+    for (const QString &grade: grades) {
+        if (contains(snapshot, grade)) return grade;
+    }
+    return "未知结局";
+}
+
+bool Controller::saveCompletedGame(const Snapshot &snapshot, const QString &grade, QString *error) const {
+    if (!snapshot.ok || snapshot.image.empty()) {
+        if (error) *error = "完整对局结算截图无效";
+        return false;
+    }
+    QDir directory(options_.outputDirectory);
+    if (!directory.exists() && !directory.mkpath(".")) {
+        if (error) *error = "无法创建结算截图目录：" + options_.outputDirectory;
+        return false;
+    }
+    const QString fileName = QString("game-%1-%2-%3.png")
+            .arg(gamesStarted_, 6, 10, QChar('0'))
+            .arg(grade, QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz"));
+    QString writeError;
+    if (!flow::writePng(directory.filePath(fileName), snapshot.image, &writeError)) {
+        if (error) *error = "保存完整对局结算截图失败：" + writeError;
+        return false;
+    }
+    return true;
 }
 
 void Controller::saveFailure(const QString &reason, const Snapshot *snapshot) const {
