@@ -1,0 +1,61 @@
+name: 问题报告
+description: 报告普通模式识别、操作或构建问题
+title: '[Bug] '
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 请勿上传昵称、头像、联系人、窗口句柄或未脱敏的微信截图。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: Release 标签或 commit SHA
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 问题类型
+      options:
+        - 窗口识别
+        - OCR
+        - 点击或滚动
+        - 策略决策
+        - 分享重转
+        - 构建或依赖
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 实际行为
+      description: 请附最小必要日志；上传前删除私人信息。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      placeholder: Windows 11 24H2；微信版本；窗口尺寸；是否最小化或切换虚拟桌面
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交确认
+      options:
+        - label: 我只在普通模式复现了该问题
+          required: true
+        - label: 我已移除昵称、头像、联系人和其他私人信息
+          required: true
+        - label: 我确认没有实际发送分享消息
+          required: true

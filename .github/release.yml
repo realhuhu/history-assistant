@@ -1,0 +1,37 @@
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+      - duplicate
+      - invalid
+  categories:
+    - title: 新功能
+      labels:
+        - enhancement
+        - feature
+    - title: 修复
+      labels:
+        - bug
+        - fix
+    - title: 文档与数据
+      labels:
+        - documentation
+        - data
+    - title: 维护
+      labels:
+        - dependencies
+        - maintenance
+    - title: 其他变更
+      labels:
+        - '*'
+  change-template: '- $TITLE @$AUTHOR (#$NUMBER)'
+  template: |
+    ## 本次更新
+
+    $CHANGES
+
+    ## 下载说明
+
+    下载 `history-assistant-*-windows-x64.zip`，校验同名 `.sha256` 后解压运行 `history_ui.exe`。
+
+    本项目仅支持普通模式；50% 表示凑齐目标阵容后的单次结算概率。

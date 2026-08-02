@@ -1,0 +1,16 @@
+* text=auto
+
+*.cpp text eol=lf
+*.h text eol=lf
+*.md text eol=lf
+*.mjs text eol=lf
+*.csv text eol=lf
+
+# Required runtime data: keep it versioned for reproducible builds, but hide
+# the 13 MB generated payload from normal code review and language statistics.
+/data/strategy_policy.json -diff linguist-generated=true
+/data/rapidocr/models/*.onnx binary linguist-generated=true
+/data/rapidocr/models/keys.txt linguist-generated=true
+/docs/assets/*.mp4 binary
+/docs/assets/*.png binary
+/src/third_party/rapidocr/** linguist-vendored=true

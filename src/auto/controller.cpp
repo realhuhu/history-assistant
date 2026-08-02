@@ -1,0 +1,1025 @@
+#include "controller.h"
+
+#include "flow/capture.h"
+#include "flow/input.h"
+#include "flow/window.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSet>
+
+#include <opencv2/core.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <functional>
+#include <thread>
+
+namespace history {
+namespace {
+
+void pauseMs(int milliseconds) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+}
+
+QJsonObject pointJson(const QPoint &point) {
+    return {{"x", point.x()}, {"y", point.y()}};
+}
+
+QJsonArray slotsJson(const QStringList &lineup) {
+    QJsonArray result;
+    for (const QString &entry: lineup) result.append(entry.isEmpty() ? QJsonValue::Null : QJsonValue(entry));
+    return result;
+}
+
+bool imagesDiffer(const cv::Mat &left, const cv::Mat &right) {
+    if (left.empty() || right.empty() || left.size() != right.size() || left.type() != right.type()) return true;
+    cv::Mat difference;
+    cv::absdiff(left, right, difference);
+    return cv::countNonZero(difference.reshape(1)) > 32;
+}
+
+bool candidateImagesDiffer(const cv::Mat &left, const cv::Mat &right) {
+    if (left.empty() || right.empty() || left.size() != right.size() || left.type() != right.type()) return true;
+    const int top = std::clamp(qRound(415 * left.rows / 780.0), 0, left.rows - 1);
+    const int bottom = std::clamp(qRound(718 * left.rows / 780.0), top + 1, left.rows);
+    return imagesDiffer(left.rowRange(top, bottom), right.rowRange(top, bottom));
+}
+
+int editDistance(const QString &left, const QString &right) {
+    QVector<int> previous(right.size() + 1);
+    QVector<int> current(right.size() + 1);
+    for (int column = 0; column <= right.size(); ++column) previous[column] = column;
+    for (int row = 1; row <= left.size(); ++row) {
+        current[0] = row;
+        for (int column = 1; column <= right.size(); ++column) {
+            const int substitution = previous[column - 1] + (left[row - 1] == right[column - 1] ? 0 : 1);
+            current[column] = std::min({previous[column] + 1, current[column - 1] + 1, substitution});
+        }
+        previous.swap(current);
+    }
+    return previous[right.size()];
+}
+
+int containedEditDistance(const QString &ocrText, const QString &name) {
+    if (ocrText.isEmpty() || name.isEmpty()) return std::max(ocrText.size(), name.size());
+    if (ocrText.size() <= name.size()) return editDistance(ocrText, name);
+    int best = editDistance(ocrText, name);
+    for (int start = 0; start + name.size() <= ocrText.size(); ++start) {
+        best = std::min(best, editDistance(ocrText.mid(start, name.size()), name));
+    }
+    return best;
+}
+
+} // namespace
+
+Controller::Controller(const Strategy &strategy, AutomationOptions options)
+    : strategy_(strategy), options_(std::move(options)), ocr_(options_.modelsDirectory),
+      slots_(QStringList() << QString() << QString() << QString() << QString() << QString() << QString()) {}
+
+bool Controller::discoverWindow(QString *error) {
+    flow::WindowFilter filter;
+    filter.processName = "WeChatAppEx";
+    filter.title = "历史大乱斗";
+    filter.exactTitle = true;
+    const QVector<flow::WindowInfo> roots = flow::enumerateTopLevelWindows(filter);
+    if (roots.size() == 1) {
+        const QVector<flow::WindowInfo> children = flow::findDescendantsByClass(
+                roots.first().hwnd, "Chrome_RenderWidgetHostHWND");
+        if (children.size() == 1) {
+            rootHwnd_ = roots.first().hwnd;
+            targetHwnd_ = children.first().hwnd;
+        }
+    }
+
+    if (!targetHwnd_ && options_.manualWindowFallback) {
+        emitEvent("window_pick_required", {{"message", "请点击“历史大乱斗”小程序窗口"}});
+        POINT point{};
+        const HWND picked = flow::pickWindowByMouseClick(&point);
+        if (picked) {
+            const flow::WindowInfo leaf = flow::inspectWindow(picked);
+            const HWND root = leaf.root ? leaf.root : picked;
+            const flow::WindowInfo rootInfo = flow::inspectWindow(root);
+            if (rootInfo.processName.compare("WeChatAppEx", Qt::CaseInsensitive) == 0 &&
+                rootInfo.title == "历史大乱斗") {
+                const QVector<flow::WindowInfo> children = flow::findDescendantsByClass(
+                        root, "Chrome_RenderWidgetHostHWND");
+                if (children.size() == 1) {
+                    rootHwnd_ = root;
+                    targetHwnd_ = children.first().hwnd;
+                } else if (leaf.className == "Chrome_RenderWidgetHostHWND") {
+                    rootHwnd_ = root;
+                    targetHwnd_ = picked;
+                }
+            }
+        }
+    }
+
+    if (!targetHwnd_) {
+        if (error) {
+            *error = roots.isEmpty() ? "未找到“历史大乱斗”窗口" :
+                     "无法唯一确定 Chrome_RenderWidgetHostHWND 子窗口";
+        }
+        return false;
+    }
+    const flow::WindowInfo target = flow::inspectWindow(targetHwnd_);
+    clientWidth_ = target.clientRect.right - target.clientRect.left;
+    clientHeight_ = target.clientRect.bottom - target.clientRect.top;
+    if (clientWidth_ <= 0 || clientHeight_ <= 0) {
+        if (error) *error = "目标客户区尺寸无效";
+        return false;
+    }
+    emitEvent("window_found", {
+            {"rootHwnd", flow::hwndToString(rootHwnd_)},
+            {"targetHwnd", flow::hwndToString(targetHwnd_)},
+            {"width", clientWidth_}, {"height", clientHeight_},
+            {"dpi", static_cast<int>(target.dpi)}
+    });
+    return true;
+}
+
+Controller::Snapshot Controller::scan() {
+    Snapshot snapshot;
+    if (!flow::isValidWindow(targetHwnd_)) {
+        snapshot.error = "目标HWND已经失效";
+        return snapshot;
+    }
+    const flow::CaptureResult capture = flow::captureWindow(targetHwnd_);
+    if (!capture.ok) {
+        snapshot.error = capture.error;
+        return snapshot;
+    }
+    flow::OcrRunResult result = ocr_.recognize(capture.image);
+    if (!result.ok) {
+        snapshot.error = result.error;
+        return snapshot;
+    }
+    snapshot.ok = true;
+    snapshot.width = capture.image.cols;
+    snapshot.height = capture.image.rows;
+    snapshot.image = capture.image;
+    snapshot.tokens = result.tokens;
+    clientWidth_ = snapshot.width;
+    clientHeight_ = snapshot.height;
+    remember(snapshot);
+    return snapshot;
+}
+
+bool Controller::waitFor(const std::function<bool(const Snapshot &)> &predicate,
+                         int timeoutMs, Snapshot *snapshot, QString *error) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    QString lastError;
+    while (!stopRequested_ && std::chrono::steady_clock::now() < deadline) {
+        Snapshot current = scan();
+        if (current.ok) {
+            if (predicate(current)) {
+                if (snapshot) *snapshot = std::move(current);
+                return true;
+            }
+        } else {
+            lastError = current.error;
+        }
+        pauseMs(220);
+    }
+    if (error) {
+        *error = stopRequested_ ? "收到停止请求" :
+                 lastError.isEmpty() ? "等待页面状态变化超时" : lastError;
+    }
+    return false;
+}
+
+Controller::PageKind Controller::classify(const Snapshot &snapshot) const {
+    if (!snapshot.ok) return PageKind::Unknown;
+    if (contains(snapshot, "再战一局") || contains(snapshot, "千秋万代")) return PageKind::Result;
+    if (contains(snapshot, "选择治国方略")) return PageKind::Policy;
+    if (contains(snapshot, "组建朝堂")) return PageKind::Game;
+    if (contains(snapshot, "普通模式") && contains(snapshot, "历史大乱斗")) return PageKind::Home;
+    return PageKind::Unknown;
+}
+
+QString Controller::normalized(const QString &text) const {
+    QString result;
+    result.reserve(text.size());
+    for (const QChar character: text) {
+        if (character.isLetterOrNumber()) result.append(character.toLower());
+    }
+    return result;
+}
+
+bool Controller::contains(const Snapshot &snapshot, const QString &text) const {
+    const QString wanted = normalized(text);
+    if (wanted.isEmpty()) return false;
+    for (const flow::OcrToken &token: snapshot.tokens) {
+        if (normalized(token.text).contains(wanted)) return true;
+    }
+    return false;
+}
+
+const flow::OcrToken *Controller::findText(const Snapshot &snapshot, const QString &text,
+                                           int minY, int maxY, bool exact) const {
+    const QString wanted = normalized(text);
+    const flow::OcrToken *best = nullptr;
+    int bestScore = -1;
+    for (const flow::OcrToken &token: snapshot.tokens) {
+        if (minY >= 0 && token.center.y() < minY) continue;
+        if (maxY >= 0 && token.center.y() > maxY) continue;
+        const QString actual = normalized(token.text);
+        const bool matches = exact ? actual == wanted : actual.contains(wanted);
+        if (!matches) continue;
+        const int score = (actual == wanted ? 10000 : 0) + wanted.size() * 100 - actual.size();
+        if (score > bestScore) {
+            bestScore = score;
+            best = &token;
+        }
+    }
+    return best;
+}
+
+const flow::OcrToken *Controller::findHeroText(const Snapshot &snapshot, const QString &heroName,
+                                               const QString &faction, int stroke,
+                                               int minY, int maxY, QString *correctedFrom) const {
+    if (correctedFrom) correctedFrom->clear();
+    if (const flow::OcrToken *exact = findText(snapshot, heroName, minY, maxY)) return exact;
+
+    const QString wanted = normalized(heroName);
+    QStringList candidates = strategy_.bucketHeroes(faction, stroke);
+    for (const QString &picked: slots_) candidates.removeAll(picked);
+    if (wanted.size() < 2 || !candidates.contains(heroName)) return nullptr;
+
+    const flow::OcrToken *best = nullptr;
+    QString bestOcrText;
+    int bestDistance = 2;
+    float bestConfidence = -1;
+    for (const flow::OcrToken &token: snapshot.tokens) {
+        if (token.center.y() < minY || token.center.y() > maxY) continue;
+        if (token.box.left() > qRound(snapshot.width * 0.52) || token.confidence < 0.25f) continue;
+        const QString actual = normalized(token.text);
+        // Do not treat a truncated one-character detection as a two-character
+        // name: another longer candidate with the same surname could be clicked.
+        if (actual.size() < wanted.size()) continue;
+        const int targetDistance = containedEditDistance(actual, wanted);
+        if (targetDistance > 1) continue;
+
+        int nearestOther = 1000;
+        for (const QString &candidate: candidates) {
+            if (candidate == heroName) continue;
+            nearestOther = std::min(nearestOther, containedEditDistance(actual, normalized(candidate)));
+        }
+        // Accept only when the requested hero is the unique nearest name in
+        // this exact faction/stroke bucket. Ambiguous OCR is never clicked.
+        if (targetDistance >= nearestOther) continue;
+        if (targetDistance < bestDistance ||
+            (targetDistance == bestDistance && token.confidence > bestConfidence)) {
+            best = &token;
+            bestOcrText = token.text;
+            bestDistance = targetDistance;
+            bestConfidence = token.confidence;
+        }
+    }
+    if (best && correctedFrom) *correctedFrom = bestOcrText;
+    return best;
+}
+
+void Controller::remember(const Snapshot &snapshot) {
+    static const QStringList labels{
+            "普通模式", "抽", "只转阵营", "只转笔画", "分享给好友", "抽下一签",
+            "选择国策", "无为而治", "确认方略", "再战一局"
+    };
+    for (const QString &label: labels) {
+        if (const flow::OcrToken *token = findText(snapshot, label)) {
+            rememberedPoints_.insert(normalized(label), token->center);
+        }
+    }
+    for (const QString &position: strategy_.positions()) {
+        if (const flow::OcrToken *token = findText(snapshot, position + "待选")) {
+            rememberedPoints_.insert(normalized(position + "待选"), token->center);
+        }
+    }
+}
+
+bool Controller::clickPoint(QPoint point, const QString &label, QString *error) {
+    const HWND foregroundBefore = GetForegroundWindow();
+    if (!flow::click(targetHwnd_, point, error)) return false;
+    pauseMs(80);
+    const HWND foregroundAfter = GetForegroundWindow();
+    emitEvent("click", {
+            {"label", label}, {"point", pointJson(point)},
+            {"foregroundBefore", flow::hwndToString(foregroundBefore)},
+            {"foregroundAfter", flow::hwndToString(foregroundAfter)},
+            {"foregroundUnchanged", foregroundBefore == foregroundAfter}
+    });
+    return true;
+}
+
+bool Controller::clickText(const Snapshot &snapshot, const QString &text,
+                           QString *error, int minY, int maxY) {
+    if (const flow::OcrToken *token = findText(snapshot, text, minY, maxY)) {
+        return clickPoint(token->center, text, error);
+    }
+    const QString key = normalized(text);
+    if (rememberedPoints_.contains(key)) return clickPoint(rememberedPoints_.value(key), text + "(memory)", error);
+    if (error) *error = "OCR中未找到可点击文本：" + text;
+    return false;
+}
+
+QPoint Controller::scaledPoint(int x, int y) const {
+    return QPoint(qRound(x * clientWidth_ / 414.0), qRound(y * clientHeight_ / 780.0));
+}
+
+QPoint Controller::positionPoint(int position, const Snapshot &snapshot) const {
+    if (position >= 0 && position < strategy_.positions().size()) {
+        const QString label = strategy_.positions()[position] + "待选";
+        if (const flow::OcrToken *token = findText(snapshot, label, 280, 430)) return token->center;
+        if (rememberedPoints_.contains(normalized(label))) return rememberedPoints_.value(normalized(label));
+    }
+    static const QPoint base[6] = {
+            QPoint(207, 305), QPoint(147, 348), QPoint(267, 348),
+            QPoint(87, 391), QPoint(207, 391), QPoint(327, 391)
+    };
+    return position >= 0 && position < 6 ? scaledPoint(base[position].x(), base[position].y()) : QPoint();
+}
+
+bool Controller::ensureHome(Snapshot *snapshot, QString *error) {
+    Snapshot current = scan();
+    if (current.ok && classify(current) == PageKind::Home) {
+        if (snapshot) *snapshot = std::move(current);
+        return true;
+    }
+    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
+        if (!clickPoint(scaledPoint(21, 41), "返回首页", error)) return false;
+        if (waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Home; },
+                    1800, &current, nullptr)) {
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+    }
+    if (error) *error = "连续三次未能返回普通模式首页";
+    return false;
+}
+
+bool Controller::enterNormalMode(Snapshot *snapshot, QString *error) {
+    Snapshot current = snapshot ? *snapshot : scan();
+    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
+        if (classify(current) == PageKind::Game) {
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+        if (classify(current) != PageKind::Home) {
+            if (!ensureHome(&current, error)) return false;
+        }
+        if (!clickText(current, "普通模式", error)) return false;
+        if (waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Game; },
+                    2500, &current, nullptr)) {
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+        current = scan();
+    }
+    if (error) *error = "连续三次点击“普通模式”后页面未进入组建朝堂";
+    return false;
+}
+
+bool Controller::startFirstDraw(Snapshot *snapshot, QString *error) {
+    Snapshot current = snapshot ? *snapshot : scan();
+    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
+        if (contains(current, "请选择1位人才点击入朝") && parseBucket(current, nullptr, nullptr)) {
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+        const flow::OcrToken *draw = findText(current, "抽", 175, 270, true);
+        if (!draw) {
+            if (error) *error = "未找到第一签“抽”按钮";
+            return false;
+        }
+        if (!clickPoint(draw->center, "抽", error)) return false;
+        if (waitFor([this](const Snapshot &page) {
+                QString faction;
+                int stroke = 0;
+                return contains(page, "请选择1位人才点击入朝") && parseBucket(page, &faction, &stroke);
+            }, 8500, &current, nullptr)) {
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+        current = scan();
+    }
+    if (error) *error = "连续三次未能完成第一签转盘";
+    return false;
+}
+
+bool Controller::waitForReadyWheel(Snapshot *snapshot, QString *error) {
+    return waitFor([this](const Snapshot &page) {
+        QString faction;
+        int stroke = 0;
+        return classify(page) == PageKind::Game && contains(page, "请选择1位人才点击入朝") &&
+               parseBucket(page, &faction, &stroke);
+    }, 8500, snapshot, error);
+}
+
+bool Controller::parseBucket(const Snapshot &snapshot, QString *faction, int *stroke) const {
+    QString foundFaction;
+    int foundStroke = 0;
+    for (const QString &candidate: strategy_.factions()) {
+        const flow::OcrToken *token = findText(snapshot, candidate,
+                                               qRound(105 * snapshot.height / 780.0),
+                                               qRound(180 * snapshot.height / 780.0), true);
+        if (token && token->center.x() < snapshot.width / 2) {
+            foundFaction = candidate;
+            break;
+        }
+    }
+    for (int candidate = 1; candidate <= 4; ++candidate) {
+        const flow::OcrToken *token = findText(snapshot, strategy_.strokeText(candidate),
+                                               qRound(105 * snapshot.height / 780.0),
+                                               qRound(180 * snapshot.height / 780.0), true);
+        if (token && token->center.x() > snapshot.width / 2) {
+            foundStroke = candidate;
+            break;
+        }
+    }
+    if (faction) *faction = foundFaction;
+    if (stroke) *stroke = foundStroke;
+    return !foundFaction.isEmpty() && foundStroke > 0;
+}
+
+bool Controller::scrollCandidatesToTop(Snapshot *snapshot, QString *error) {
+    Snapshot current = snapshot ? *snapshot : scan();
+    int stationaryCount = 0;
+    for (int step = 0; step < 90 && !stopRequested_; ++step) {
+        const cv::Mat before = current.image.clone();
+        QString wheelError;
+        if (!flow::wheel(targetHwnd_, scaledPoint(207, 600), WHEEL_DELTA, &wheelError)) {
+            if (error) *error = wheelError;
+            return false;
+        }
+        pauseMs(160);
+        Snapshot next = scan();
+        if (!next.ok) {
+            if (error) *error = next.error;
+            return false;
+        }
+        if (!candidateImagesDiffer(before, next.image)) ++stationaryCount;
+        else stationaryCount = 0;
+        current = std::move(next);
+        if (stationaryCount >= 2) break;
+    }
+    if (stopRequested_) {
+        if (error) *error = "收到停止请求";
+        return false;
+    }
+    if (snapshot) *snapshot = std::move(current);
+    return true;
+}
+
+Controller::HeroPickOutcome Controller::findAndPickHero(const Decision &decision,
+                                                        Snapshot *snapshot, QString *error) {
+    Snapshot current = snapshot ? *snapshot : scan();
+    QString expectedFaction;
+    int expectedStroke = 0;
+    if (!parseBucket(current, &expectedFaction, &expectedStroke)) {
+        if (error) *error = "寻找候选人物前无法确认当前阵营和笔画";
+        return HeroPickOutcome::Fatal;
+    }
+    // A wx scroll-view can preserve its offset after the candidate model is
+    // replaced. Always normalize to the top before the one-way full scan.
+    if (!scrollCandidatesToTop(&current, error)) return HeroPickOutcome::Fatal;
+
+    int stationaryCount = 0;
+    for (int pageIndex = 0; pageIndex < 90 && !stopRequested_; ++pageIndex) {
+        QString currentFaction;
+        int currentStroke = 0;
+        if (!parseBucket(current, &currentFaction, &currentStroke) ||
+            currentFaction != expectedFaction || currentStroke != expectedStroke) {
+            emitEvent("hero_search_restart", {
+                    {"hero", decision.hero}, {"reason", "wheel_changed"},
+                    {"expectedFaction", expectedFaction}, {"expectedStroke", expectedStroke},
+                    {"actualFaction", currentFaction}, {"actualStroke", currentStroke}
+            });
+            if (!restartFromGame(&current, error)) return HeroPickOutcome::Fatal;
+            if (snapshot) *snapshot = std::move(current);
+            return HeroPickOutcome::Restarted;
+        }
+        const int minCandidateY = qRound(415 * current.height / 780.0);
+        const int maxCandidateY = qRound(718 * current.height / 780.0);
+        QString correctedFrom;
+        const flow::OcrToken *hero = findHeroText(current, decision.hero, expectedFaction, expectedStroke,
+                                                  minCandidateY, maxCandidateY, &correctedFrom);
+        flow::OcrToken focusedHero;
+        if (!hero && maxCandidateY > minCandidateY && maxCandidateY <= current.image.rows) {
+            // Cropping makes RapidOCR scale the small candidate names much
+            // more aggressively than it can on the full 414x780 screenshot.
+            const cv::Mat candidateCrop = current.image.rowRange(minCandidateY, maxCandidateY).clone();
+            const flow::OcrRunResult focusedRun = ocr_.recognize(candidateCrop);
+            if (focusedRun.ok) {
+                Snapshot focused;
+                focused.ok = true;
+                focused.width = candidateCrop.cols;
+                focused.height = candidateCrop.rows;
+                focused.tokens = focusedRun.tokens;
+                QString focusedCorrection;
+                if (const flow::OcrToken *match = findHeroText(
+                            focused, decision.hero, expectedFaction, expectedStroke,
+                            0, candidateCrop.rows - 1, &focusedCorrection)) {
+                    focusedHero = *match;
+                    focusedHero.box.translate(0, minCandidateY);
+                    focusedHero.center.ry() += minCandidateY;
+                    hero = &focusedHero;
+                    correctedFrom = focusedCorrection;
+                }
+            }
+        }
+        if (hero) {
+            if (!correctedFrom.isEmpty()) {
+                emitEvent("hero_ocr_corrected", {
+                        {"hero", decision.hero}, {"ocrText", correctedFrom},
+                        {"faction", expectedFaction}, {"stroke", expectedStroke},
+                        {"confidence", hero->confidence}
+                });
+            }
+            emitEvent("hero_found", {{"hero", decision.hero}, {"page", pageIndex},
+                                      {"point", pointJson(hero->center)}});
+            if (!clickPoint(hero->center, "选择人物:" + decision.hero, error)) return HeroPickOutcome::Fatal;
+            pauseMs(250);
+            Snapshot selected = scan();
+            if (!selected.ok) {
+                if (error) *error = selected.error;
+                return HeroPickOutcome::Fatal;
+            }
+            if (contains(selected, "点击上方高亮位置") ||
+                (!contains(selected, "抽下一签") && !contains(selected, "六位齐备"))) {
+                const QPoint slotPoint = positionPoint(decision.position, selected);
+                if (slotPoint.isNull() || !clickPoint(slotPoint, "放入位置:" + decision.positionName, error)) {
+                    return HeroPickOutcome::Fatal;
+                }
+            }
+            if (!waitFor([this](const Snapshot &page) {
+                    return contains(page, "抽下一签") || contains(page, "六位齐备") || contains(page, "选择国策");
+                }, 2600, &selected, error)) return HeroPickOutcome::Fatal;
+            slots_[decision.position] = decision.hero;
+            emitEvent("hero_picked", {
+                    {"hero", decision.hero}, {"position", decision.positionName},
+                    {"slots", slotsJson(slots_)}
+            });
+            if (snapshot) *snapshot = std::move(selected);
+            return HeroPickOutcome::Picked;
+        }
+
+        const cv::Mat before = current.image.clone();
+        const HWND foregroundBefore = GetForegroundWindow();
+        QString wheelError;
+        if (!flow::wheel(targetHwnd_, scaledPoint(207, 600), -WHEEL_DELTA, &wheelError)) {
+            if (error) *error = wheelError;
+            return HeroPickOutcome::Fatal;
+        }
+        pauseMs(180);
+        const HWND foregroundAfter = GetForegroundWindow();
+        Snapshot next = scan();
+        if (!next.ok) {
+            if (error) *error = next.error;
+            return HeroPickOutcome::Fatal;
+        }
+        emitEvent("candidate_scroll", {
+                {"hero", decision.hero}, {"page", pageIndex + 1},
+                {"foregroundUnchanged", foregroundBefore == foregroundAfter}
+        });
+        if (!candidateImagesDiffer(before, next.image)) ++stationaryCount;
+        else stationaryCount = 0;
+        current = std::move(next);
+        if (stationaryCount >= 2) break;
+    }
+    if (stopRequested_) {
+        if (error) *error = "收到停止请求";
+        return HeroPickOutcome::Fatal;
+    }
+    emitEvent("hero_search_restart", {
+            {"hero", decision.hero}, {"reason", "ocr_not_found"},
+            {"faction", expectedFaction}, {"stroke", expectedStroke}
+    });
+    if (!restartFromGame(&current, error)) return HeroPickOutcome::Fatal;
+    if (snapshot) *snapshot = std::move(current);
+    return HeroPickOutcome::Restarted;
+}
+
+bool Controller::acquireShareReroll(Snapshot *snapshot, QString *error) {
+    if (shareUsed_) {
+        if (error) *error = "本局分享重转机会已经使用";
+        return false;
+    }
+    Snapshot current = snapshot ? *snapshot : scan();
+    flow::WindowFilter popupFilter;
+    popupFilter.title = "微信发送给";
+    popupFilter.exactTitle = true;
+    popupFilter.includeInvisible = true;
+    QSet<HWND> existing;
+    for (const flow::WindowInfo &window: flow::enumerateTopLevelWindows(popupFilter)) existing.insert(window.hwnd);
+
+    const HWND foregroundBeforeShare = GetForegroundWindow();
+    if (!clickText(current, "分享给好友", error, 190, 270)) return false;
+    HWND popup = nullptr;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!stopRequested_ && std::chrono::steady_clock::now() < deadline && !popup) {
+        for (const flow::WindowInfo &window: flow::enumerateTopLevelWindows(popupFilter)) {
+            if (!existing.contains(window.hwnd) && window.title == "微信发送给") {
+                popup = window.hwnd;
+                break;
+            }
+        }
+        if (!popup) pauseMs(100);
+    }
+    if (!popup) {
+        if (error) *error = "分享操作后未发现本次新建的“微信发送给”窗口";
+        return false;
+    }
+    const flow::WindowInfo popupInfo = flow::inspectWindow(popup);
+    if (popupInfo.title != "微信发送给") {
+        if (error) *error = "分享窗口标题严格校验失败";
+        return false;
+    }
+    QString closeError;
+    if (!flow::closeWindow(popup, "微信发送给", 3000, &closeError)) {
+        if (error) *error = closeError;
+        return false;
+    }
+    const HWND foregroundAfterClose = GetForegroundWindow();
+    if (foregroundBeforeShare && IsWindow(foregroundBeforeShare) &&
+        foregroundAfterClose != foregroundBeforeShare &&
+        (foregroundAfterClose == rootHwnd_ || foregroundAfterClose == targetHwnd_)) {
+        SetForegroundWindow(foregroundBeforeShare);
+    }
+    shareUsed_ = true;
+    emitEvent("share_popup_closed", {{"hwnd", flow::hwndToString(popup)},
+                                      {"process", popupInfo.processName},
+                                      {"foregroundRestored", GetForegroundWindow() == foregroundBeforeShare}});
+    if (!waitFor([this](const Snapshot &page) {
+            return classify(page) == PageKind::Game && contains(page, "免费重转1次");
+        }, 3000, &current, error)) return false;
+    if (snapshot) *snapshot = std::move(current);
+    return true;
+}
+
+bool Controller::performReroll(DecisionType type, Snapshot *snapshot, QString *error) {
+    if (rerollsUsed_ >= 2 || (type != DecisionType::RerollFaction && type != DecisionType::RerollStroke)) {
+        if (error) *error = "策略请求了不可用的重转";
+        return false;
+    }
+    Snapshot current = snapshot ? *snapshot : scan();
+    if (rerollsUsed_ == 1 && !shareUsed_) {
+        if (!acquireShareReroll(&current, error)) return false;
+    }
+    const QString button = type == DecisionType::RerollFaction ? "只转阵营" : "只转笔画";
+    if (!clickText(current, button, error, 190, 270)) return false;
+    ++rerollsUsed_;
+    emitEvent("reroll", {{"type", decisionTypeName(type)}, {"used", rerollsUsed_},
+                          {"remaining", 2 - rerollsUsed_}});
+    if (!waitForReadyWheel(&current, error)) return false;
+    if (snapshot) *snapshot = std::move(current);
+    return true;
+}
+
+bool Controller::drawNext(Snapshot *snapshot, QString *error) {
+    Snapshot current = snapshot ? *snapshot : scan();
+    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
+        if (contains(current, "请选择1位人才点击入朝") && parseBucket(current, nullptr, nullptr)) {
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+        if (!clickText(current, "抽下一签", error, 170, 280)) return false;
+        if (waitForReadyWheel(&current, nullptr)) {
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+        current = scan();
+    }
+    if (error) *error = "连续三次点击“抽下一签”后转盘未完成";
+    return false;
+}
+
+bool Controller::choosePolicy(Snapshot *snapshot, QString *error) {
+    Snapshot current = snapshot ? *snapshot : scan();
+    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
+        if (classify(current) == PageKind::Policy) break;
+        if (!clickText(current, "选择国策", error)) return false;
+        if (waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Policy; },
+                    2500, &current, nullptr)) break;
+        current = scan();
+    }
+    if (classify(current) != PageKind::Policy) {
+        if (error) *error = "连续三次未进入国策页";
+        return false;
+    }
+
+    const flow::OcrToken *policy = findText(current, "无为而治");
+    for (int index = 0; !policy && index < 10; ++index) {
+        QString wheelError;
+        if (!flow::wheel(targetHwnd_, scaledPoint(207, 600), -WHEEL_DELTA, &wheelError)) {
+            if (error) *error = wheelError;
+            return false;
+        }
+        pauseMs(160);
+        current = scan();
+        policy = findText(current, "无为而治");
+    }
+    if (!policy || !clickPoint(policy->center, "无为而治", error)) {
+        if (error && error->isEmpty()) *error = "国策页未找到“无为而治”";
+        return false;
+    }
+    pauseMs(220);
+    current = scan();
+    if (!current.ok) {
+        if (error) *error = current.error;
+        return false;
+    }
+    if (!clickText(current, "确认方略", error)) return false;
+    if (!waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Result; },
+                 10000, &current, error)) return false;
+    if (snapshot) *snapshot = std::move(current);
+    return true;
+}
+
+bool Controller::restartFromGame(Snapshot *snapshot, QString *error) {
+    Snapshot home;
+    if (!ensureHome(&home, error)) return false;
+    emitEvent("game_restarted", {{"reason", "strategy_restart"}, {"slots", slotsJson(slots_)}});
+    if (snapshot) *snapshot = std::move(home);
+    return true;
+}
+
+bool Controller::playAgain(Snapshot *snapshot, QString *error) {
+    Snapshot current = snapshot ? *snapshot : scan();
+    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
+        if (classify(current) == PageKind::Game) {
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+        if (!clickText(current, "再战一局", error)) return false;
+        if (waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Game; },
+                    3000, &current, nullptr)) {
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+        current = scan();
+    }
+    if (error) *error = "连续三次点击“再战一局”后未回到组建朝堂";
+    return false;
+}
+
+Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *error) {
+    Snapshot current = snapshot ? *snapshot : scan();
+    while (!stopRequested_) {
+        if (slots_.count(QString()) == 0) {
+            if (!validateTarget(error)) return GameOutcome::Fatal;
+            if (!choosePolicy(&current, error)) return GameOutcome::Fatal;
+            if (snapshot) *snapshot = std::move(current);
+            return GameOutcome::ResultReady;
+        }
+
+        QString faction;
+        int stroke = 0;
+        if (!parseBucket(current, &faction, &stroke)) {
+            if (error) *error = "无法从OCR结果解析当前阵营和笔画";
+            return GameOutcome::Fatal;
+        }
+        const int tokensRemaining = 2 - rerollsUsed_;
+        const Decision decision = strategy_.decide(slots_, tokensRemaining, faction, stroke);
+        emitEvent("decision", {
+                {"game", gamesStarted_}, {"round", 7 - slots_.count(QString())},
+                {"faction", faction}, {"stroke", stroke},
+                {"tokensRemaining", tokensRemaining},
+                {"action", decisionTypeName(decision.type)},
+                {"hero", decision.hero}, {"position", decision.positionName},
+                {"remainingTargets", decision.remainingTargets},
+                {"slots", slotsJson(slots_)}
+        });
+
+        if (decision.type == DecisionType::Restart) {
+            if (!restartFromGame(&current, error)) return GameOutcome::Fatal;
+            if (snapshot) *snapshot = std::move(current);
+            return GameOutcome::Restarted;
+        }
+        if (decision.type == DecisionType::RerollFaction ||
+            decision.type == DecisionType::RerollStroke) {
+            if (!performReroll(decision.type, &current, error)) return GameOutcome::Fatal;
+            continue;
+        }
+        const HeroPickOutcome pickOutcome = findAndPickHero(decision, &current, error);
+        if (pickOutcome == HeroPickOutcome::Fatal) return GameOutcome::Fatal;
+        if (pickOutcome == HeroPickOutcome::Restarted) {
+            if (snapshot) *snapshot = std::move(current);
+            return GameOutcome::Restarted;
+        }
+        if (slots_.count(QString()) == 0) continue;
+        if (!drawNext(&current, error)) return GameOutcome::Fatal;
+    }
+    if (error) *error = "收到停止请求";
+    return GameOutcome::Fatal;
+}
+
+bool Controller::validateTarget(QString *error) const {
+    if (strategy_.isTargetLineup(slots_)) return true;
+    if (error) *error = "六人阵容不在323套50%目标中：" + slots_.join(" / ");
+    return false;
+}
+
+void Controller::resetGameState() {
+    slots_ = QStringList() << QString() << QString() << QString() << QString() << QString() << QString();
+    rerollsUsed_ = 0;
+    shareUsed_ = false;
+}
+
+AutomationResult Controller::run() {
+    AutomationResult result;
+    Snapshot current;
+    QString error;
+    if (!ensureHome(&current, &error)) {
+        result.error = error;
+        saveFailure(error, &current);
+        return result;
+    }
+    bool gamePageReady = false;
+    while (!stopRequested_) {
+        if (options_.maxGames > 0 && gamesStarted_ >= options_.maxGames) {
+            result.ok = true;
+            result.gamesStarted = gamesStarted_;
+            emitEvent("max_games_reached", {{"games", gamesStarted_}});
+            return result;
+        }
+        if (!gamePageReady && !enterNormalMode(&current, &error)) {
+            result.error = error;
+            saveFailure(error, &current);
+            return result;
+        }
+        gamePageReady = false;
+        resetGameState();
+        ++gamesStarted_;
+        emitEvent("game_started", {{"game", gamesStarted_}});
+        if (!startFirstDraw(&current, &error)) {
+            result.error = error;
+            saveFailure(error, &current);
+            return result;
+        }
+
+        const GameOutcome outcome = playOneGame(&current, &error);
+        if (outcome == GameOutcome::Fatal) {
+            result.error = error;
+            result.gamesStarted = gamesStarted_;
+            saveFailure(error, &current);
+            return result;
+        }
+        if (outcome == GameOutcome::Restarted) continue;
+
+        if (contains(current, "千秋万代")) {
+            result.ok = true;
+            result.achieved = true;
+            result.gamesStarted = gamesStarted_;
+            emitEvent("success", {{"grade", "千秋万代"}, {"games", gamesStarted_},
+                                   {"slots", slotsJson(slots_)}});
+            return result;
+        }
+        emitEvent("result_retry", {{"games", gamesStarted_}, {"slots", slotsJson(slots_)}});
+        if (!playAgain(&current, &error)) {
+            result.error = error;
+            result.gamesStarted = gamesStarted_;
+            saveFailure(error, &current);
+            return result;
+        }
+        gamePageReady = true;
+    }
+    result.error = "收到停止请求";
+    result.gamesStarted = gamesStarted_;
+    saveFailure(result.error, &current);
+    return result;
+}
+
+void Controller::requestStop() {
+    stopRequested_ = true;
+}
+
+void Controller::emitEvent(const QString &event, QJsonObject details) const {
+    if (!options_.verbose) {
+        emitConciseEvent(event, details);
+        return;
+    }
+    details.insert("event", event);
+    details.insert("time", QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
+    writeOutput(QString::fromUtf8(QJsonDocument(details).toJson(QJsonDocument::Compact)) + '\n');
+}
+
+void Controller::emitConciseEvent(const QString &event, const QJsonObject &details) const {
+    QString output;
+    if (event == "window_pick_required") {
+        output = "未能唯一识别窗口，请点击“历史大乱斗”小程序窗口。\n";
+    } else if (event == "game_started") {
+        output = QString("\n========== 当前轮次：第 %1 局 ==========\n")
+                .arg(details.value("game").toInt());
+    } else if (event == "decision") {
+        const int game = details.value("game").toInt();
+        const int round = details.value("round").toInt();
+        const QString faction = details.value("faction").toString();
+        const int stroke = details.value("stroke").toInt();
+        const int tokensRemaining = details.value("tokensRemaining").toInt();
+        const QString action = details.value("action").toString();
+
+        QStringList selected;
+        const QJsonArray lineup = details.value("slots").toArray();
+        for (int position = 0; position < lineup.size() && position < strategy_.positions().size(); ++position) {
+            if (!lineup[position].isNull() && !lineup[position].toString().isEmpty()) {
+                selected.append(strategy_.positions()[position] + "=" + lineup[position].toString());
+            }
+        }
+        const QString selectedText = selected.isEmpty() ? "无" : selected.join("、");
+        QString reason;
+        bool shouldContinue = action != "restart";
+        if (action == "pick") {
+            reason = QString("识别到目标人物“%1”，放入%2后仍兼容 %3 套50%目标阵容。")
+                    .arg(details.value("hero").toString(), details.value("position").toString())
+                    .arg(details.value("remainingTargets").toInt());
+        } else if (action == "faction") {
+            reason = "当前盘面不宜直接选人；只转阵营的策略收益最高，消耗一次重转继续。";
+        } else if (action == "stroke") {
+            reason = "当前盘面不宜直接选人；只转笔画的策略收益最高，消耗一次重转继续。";
+        } else {
+            reason = "完整策略表中没有收益更高的选人或重转动作，立即重开优于继续。";
+        }
+        output = QString("[第 %1 局｜第 %2/6 抽]\n"
+                         "识别：阵营=%3，笔画=%4；已选=%5；剩余重转=%6\n"
+                         "是否继续：%7；原因：%8\n")
+                .arg(game).arg(round).arg(faction, strategy_.strokeText(stroke), selectedText)
+                .arg(tokensRemaining).arg(shouldContinue ? "是" : "否", reason);
+    } else if (event == "hero_ocr_corrected") {
+        output = QString("OCR容错：当前候选池中将“%1”唯一校正为目标人物“%2”。\n")
+                .arg(details.value("ocrText").toString(), details.value("hero").toString());
+    } else if (event == "hero_search_restart") {
+        output = QString("OCR未能可靠确认目标人物“%1”，放弃当前局并重新开始；任务继续运行。\n")
+                .arg(details.value("hero").toString());
+    } else if (event == "result_retry") {
+        output = QString("[第 %1 局结算] 是否继续：是；原因：结果不是“千秋万代”，开始下一局。\n")
+                .arg(details.value("games").toInt());
+    } else if (event == "success") {
+        output = QString("[第 %1 局结算] 是否继续：否；原因：已识别到“千秋万代”，保留结果页面。\n")
+                .arg(details.value("games").toInt());
+    }
+    if (output.isEmpty()) return;
+    writeOutput(output);
+}
+
+void Controller::writeOutput(const QString &text) const {
+    if (options_.logSink) {
+        options_.logSink(text);
+        return;
+    }
+    const QByteArray bytes = text.toUtf8();
+    fwrite(bytes.constData(), 1, static_cast<size_t>(bytes.size()), stdout);
+    fflush(stdout);
+}
+
+void Controller::writeError(const QString &text) const {
+    if (options_.logSink) {
+        options_.logSink(text);
+        return;
+    }
+    const QByteArray bytes = text.toUtf8();
+    fwrite(bytes.constData(), 1, static_cast<size_t>(bytes.size()), stderr);
+    fflush(stderr);
+}
+
+void Controller::saveFailure(const QString &reason, const Snapshot *snapshot) const {
+    if (stopRequested_ || reason == "收到停止请求") return;
+    QDir directory(options_.artifactsDirectory);
+    if (!directory.exists()) directory.mkpath(".");
+    const QString stem = QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
+    Snapshot owned;
+    const Snapshot *page = snapshot;
+    if (!page || !page->ok) {
+        owned = const_cast<Controller *>(this)->scan();
+        page = &owned;
+    }
+    if (page->ok) flow::writePng(directory.filePath(stem + ".png"), page->image, nullptr);
+
+    QJsonArray tokenArray;
+    if (page->ok) {
+        for (const flow::OcrToken &token: page->tokens) {
+            tokenArray.append(QJsonObject{
+                    {"text", token.text}, {"confidence", token.confidence},
+                    {"box", QJsonObject{{"left", token.box.left()}, {"top", token.box.top()},
+                                         {"right", token.box.right()}, {"bottom", token.box.bottom()}}}
+            });
+        }
+    }
+    QJsonObject report{
+            {"ok", false}, {"reason", reason}, {"gamesStarted", gamesStarted_},
+            {"rootHwnd", flow::hwndToString(rootHwnd_)},
+            {"targetHwnd", flow::hwndToString(targetHwnd_)},
+            {"slots", slotsJson(slots_)}, {"rerollsUsed", rerollsUsed_},
+            {"shareUsed", shareUsed_}, {"tokens", tokenArray}
+    };
+    QFile file(directory.filePath(stem + ".json"));
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        file.write(QJsonDocument(report).toJson(QJsonDocument::Indented));
+    }
+    writeError(reason + '\n');
+}
+
+} // namespace history

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: RapidOCR 上游问题
+    url: https://github.com/RapidAI/RapidOCR/issues
+    about: 与游戏自动化无关的通用 OCR 问题请优先提交到 RapidOCR 上游

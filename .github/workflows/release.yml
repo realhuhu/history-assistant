@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-windows:
+    name: Build and publish Windows x64
+    runs-on: windows-2022
+    env:
+      DEPS_DIR: ${{ github.workspace }}\.deps
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          $version = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            '${{ inputs.tag }}'
+          } else {
+            '${{ github.ref_name }}'
+          }
+          if ($version -notmatch '^v\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
+            throw "Invalid release version: $version"
+          }
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate 323 lineups and runtime policy
+        run: node tools/validate_data.mjs
+
+      - name: Install Qt 5.15.2
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          host: windows
+          target: desktop
+          arch: win64_msvc2019_64
+          cache: true
+
+      - name: Enable MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache OpenCV and ONNX Runtime
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DEPS_DIR }}
+          key: windows-x64-opencv-4.10.0-onnxruntime-1.20.1-v1
+
+      - name: Prepare verified dependencies
+        shell: pwsh
+        run: ./tools/prepare_ci_dependencies.ps1 -Destination $env:DEPS_DIR
+
+      - name: Configure
+        shell: pwsh
+        run: >-
+          cmake -S . -B build -A x64
+          -DHISTORY_QT_ROOT="$env:QT_ROOT_DIR"
+          -DHISTORY_OPENCV_DIR="$env:HISTORY_OPENCV_DIR"
+          -DHISTORY_ONNXRUNTIME_ROOT="$env:HISTORY_ONNXRUNTIME_ROOT"
+
+      - name: Build release targets
+        run: cmake --build build --config Release --target auto_history history_ui --parallel
+
+      - name: Validate compiled runtime data
+        shell: pwsh
+        run: ./build/bin/Release/auto_history.exe --validate-data
+
+      - name: Package release
+        id: package
+        shell: pwsh
+        run: ./tools/package_release.ps1 -BuildDirectory ./build -OutputDirectory ./dist -Version $env:RELEASE_VERSION
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-assistant-${{ env.RELEASE_VERSION }}-windows-x64
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        run: |
+          $arguments = @(
+            'release', 'create', $env:RELEASE_VERSION,
+            '${{ steps.package.outputs.archive }}',
+            '${{ steps.package.outputs.checksum }}',
+            './docs/assets/auto_history-demo.mp4',
+            '--title', "History Assistant $env:RELEASE_VERSION",
+            '--target', '${{ github.sha }}'
+          )
+          $notesFile = "./docs/releases/$env:RELEASE_VERSION.md"
+          if (Test-Path -LiteralPath $notesFile) {
+            $arguments += @('--notes-file', $notesFile)
+          } else {
+            $arguments += '--generate-notes'
+          }
+          if ($env:RELEASE_VERSION -match '-') { $arguments += '--prerelease' }
+          gh @arguments
+
+      - name: Write release summary
+        shell: pwsh
+        run: |
+          $releaseUrl = "https://github.com/${{ github.repository }}/releases/tag/$env:RELEASE_VERSION"
+          @"
+          ## Published $env:RELEASE_VERSION
+
+          - [GitHub Release]($releaseUrl)
+          - Windows x64 ZIP and SHA-256 checksum attached
+          - `auto_history.exe` MP4 demonstration attached
+          - RapidOCR is statically linked
+          - Includes all 323 ordinary-mode 50% lineups
+          "@ >> $env:GITHUB_STEP_SUMMARY

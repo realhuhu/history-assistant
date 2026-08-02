@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-data:
+    name: Validate ordinary-mode data
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate 323 lineups and runtime policy
+        run: node tools/validate_data.mjs
+
+  build-windows:
+    name: Build Windows x64
+    needs: validate-data
+    runs-on: windows-2022
+    env:
+      DEPS_DIR: ${{ github.workspace }}\.deps
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Qt 5.15.2
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          host: windows
+          target: desktop
+          arch: win64_msvc2019_64
+          cache: true
+
+      - name: Enable MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache OpenCV and ONNX Runtime
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DEPS_DIR }}
+          key: windows-x64-opencv-4.10.0-onnxruntime-1.20.1-v1
+
+      - name: Prepare verified dependencies
+        shell: pwsh
+        run: ./tools/prepare_ci_dependencies.ps1 -Destination $env:DEPS_DIR
+
+      - name: Configure
+        shell: pwsh
+        run: >-
+          cmake -S . -B build -A x64
+          -DHISTORY_QT_ROOT="$env:QT_ROOT_DIR"
+          -DHISTORY_OPENCV_DIR="$env:HISTORY_OPENCV_DIR"
+          -DHISTORY_ONNXRUNTIME_ROOT="$env:HISTORY_ONNXRUNTIME_ROOT"
+
+      - name: Build release targets
+        run: cmake --build build --config Release --target auto_history history_ui --parallel
+
+      - name: Validate compiled runtime data
+        shell: pwsh
+        run: ./build/bin/Release/auto_history.exe --validate-data
+
+      - name: Verify RapidOCR is statically linked
+        shell: pwsh
+        run: |
+          if (Test-Path ./build/bin/Release/rapid_ocr.dll) {
+            throw 'rapid_ocr.dll must not exist in the release runtime'
+          }
+          $dependencies = (dumpbin /dependents ./build/bin/Release/history_ui.exe) -join "`n"
+          if ($dependencies -match 'rapid_ocr\.dll') { throw 'history_ui.exe still imports rapid_ocr.dll' }
+          if ($dependencies -match 'opencv_(world|core|imgproc|imgcodecs)(?!4100)') {
+            throw 'A non-4.10 OpenCV runtime was linked'
+          }
+
+      - name: Package CI artifact
+        id: package
+        shell: pwsh
+        run: ./tools/package_release.ps1 -BuildDirectory ./build -OutputDirectory ./dist -Version "ci-${{ github.sha }}"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-assistant-windows-x64
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Write build summary
+        if: always()
+        shell: pwsh
+        run: |
+          @"
+          ## Windows x64 build
+
+          - Ordinary-mode data validation: `${{ needs.validate-data.result }}`
+          - Build result: `${{ job.status }}`
+          - OpenCV: `4.10.0`
+          - ONNX Runtime: `1.20.1`
+          - RapidOCR: statically linked from vendored source
+          - Target lineups: `323`
+          "@ >> $env:GITHUB_STEP_SUMMARY

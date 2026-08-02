@@ -1,0 +1,52 @@
+# IDE and editor state
+/.idea/
+/.vs/
+/.vscode/
+*.suo
+*.user
+*.user.*
+*.VC.db
+*.VC.opendb
+
+# CMake and compiler output
+/build*/
+/cmake-build-*/
+/out/
+/dist/
+/.deps/
+/Release/
+/Debug/
+/RelWithDebInfo/
+/MinSizeRel/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.dll
+*.exe
+
+# Runtime diagnostics and captures
+/logs/
+/artifacts/
+capture*.png
+ocr*.json
+ocr-*.png
+scroll-*.png
+*.log
+
+# Local-only tests and diagnostic CLI
+/tests/
+/src/flow_debug.cpp
+
+# OS noise
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,35 @@
+# History Assistant Windows x64
+
+这是“历史大乱斗”普通模式 OCR 自动化助手的可运行版本。
+
+## 使用
+
+1. 在微信中打开“历史大乱斗”，停留在能看到“普通模式”的页面。
+2. 保持小程序窗口未最小化，并与助手位于当前 Windows 虚拟桌面。
+3. 运行 `history_ui.exe`，点击“开始”；点击“结束”会请求安全停止。
+4. 命中“千秋万代”后程序停留在结果页。
+
+也可以运行 `auto_history.exe` 使用命令行；执行 `auto_history.exe --help` 查看参数。
+
+## 包含内容
+
+- `history_ui.exe`：开始、结束和日志界面。
+- `auto_history.exe`：命令行自动化入口。
+- `普通模式千秋万代50%组合_不含国策.csv`：全部 323 套 50% 目标阵容。
+- `strategy_policy.json`：普通模式运行策略。
+- `models/`：RapidOCR 模型和字典。
+- `release-manifest.json`：版本、平台与依赖摘要。
+
+RapidOCR C++ 封装已经静态链接，不需要 `rapid_ocr.dll`。OpenCV 使用官方 4.10.0 `opencv_world4100.dll`，ONNX Runtime 为 1.20.1。
+
+## 安全边界
+
+项目不移动物理鼠标、不主动切换前台、不选择分享联系人、不实际发送消息。分享奖励流程只关闭本次新出现且标题严格等于“微信发送给”的窗口。
+
+仅支持普通模式；不支持最小化窗口或切换到其他 Windows 虚拟桌面后继续运行。50% 表示已经凑齐目标阵容后的单次结算概率，不是每局成功率。
+
+## 许可
+
+项目代码采用 MIT License。第三方组件、OCR 模型和游戏派生数据的权利与许可证见 `THIRD_PARTY_NOTICES.md` 和 `LICENSE-RapidOCR-Apache-2.0.txt`。
+
+项目主页：https://github.com/realhuhu/history-assistant
