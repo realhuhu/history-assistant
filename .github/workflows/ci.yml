@@ -26,7 +26,7 @@ jobs:
 
       - name: Smoke-test deterministic parallel simulation
         run: >-
-          python tools/strategy.py monte-carlo --level 2 --jobs 2
+          python tools/strategy.py monte-carlo --level 2 --jobs 4
           --first-values 1,8 --last-values 1,8
           --training-trials 20 --validation-trials 20 --test-trials 20
           --finalists 2 --report-top 2
@@ -74,7 +74,13 @@ jobs:
       - name: Validate compiled runtime data
         shell: pwsh
         run: |
-          0..2 | ForEach-Object { ./build/bin/Release/auto_history.exe --validate-data --level $_ }
+          0..1 | ForEach-Object { ./build/bin/Release/auto_history.exe --validate-data --level $_ }
+          $level2 = ./build/bin/Release/auto_history.exe --validate-data --level 2 | ConvertFrom-Json
+          if ($level2.lookAheadSampleDecision.hero -ne '姬旦' -or
+              $level2.lookAheadSampleDecision.position -ne '丞相' -or
+              $level2.lookAheadSampleDecision.remainingTargets -ne 14818) {
+            throw 'Compiled Level 2 one-step look-ahead decision does not match the Python policy'
+          }
           ./build/bin/Release/auto_history.exe --validate-data --level 2 `
             --first-reroll-min-gain 7 --last-reroll-min-gain 9
 

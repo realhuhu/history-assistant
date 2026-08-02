@@ -21,10 +21,18 @@ QStringList jsonStringArray(const QJsonArray &array) {
 
 struct ActionMass {
     qint64 mass = 0;
+    qint64 nextValue = 0;
     int count = 0;
     int hero = -1;
     int position = -1;
+    int bucket = -1;
 };
+
+quint64 actionKey(int bucket, int position, int hero) {
+    return (static_cast<quint64>(bucket) << 32) |
+           (static_cast<quint64>(position) << 24) |
+           static_cast<quint32>(hero);
+}
 
 } // namespace
 
@@ -164,8 +172,15 @@ bool Strategy::load(const QString &path, int level, QString *error) {
         return false;
     }
     const QJsonObject strategy = root.value("strategy").toObject();
-    if (strategy.value("algorithm").toString() != "compatible-target-count-v3") {
+    if (strategy.value("algorithm").toString() != "compatible-target-next-value-v4") {
         if (error) *error = "不支持的策略算法";
+        return false;
+    }
+    const QJsonObject pickValueByLevel = strategy.value("pickValueByLevel").toObject();
+    if (pickValueByLevel.value("0").toString() != "compatible-target-count" ||
+        pickValueByLevel.value("1").toString() != "compatible-target-count" ||
+        pickValueByLevel.value("2").toString() != "one-step expected compatible-target-count") {
+        if (error) *error = "策略选人价值函数元数据无效";
         return false;
     }
     const QJsonObject levelParameters = strategy.value("rerollParameters").toObject()
@@ -184,7 +199,7 @@ bool Strategy::load(const QString &path, int level, QString *error) {
             {"targetCount", targets_.size()},
             {"targetDescription", targetDescription()},
             {"heroCount", heroes_.size()},
-            {"algorithm", "compatible-target-count-v3"},
+            {"algorithm", "compatible-target-next-value-v4"},
             {"rerollParameters", QJsonObject{
                     {"firstMinGain", rerollParameters_.firstMinGain},
                     {"lastMinGain", rerollParameters_.lastMinGain}
@@ -216,8 +231,16 @@ Decision Strategy::decide(const QStringList &lineup, int tokensRemaining,
     std::array<int, 6> selectedHeroes{};
     if (!lineupIds(lineup, &selectedHeroes)) return {};
 
-    QHash<quint64, ActionMass> actions;
-    for (const Target &target: targets_) {
+    QVector<int> openPositions;
+    for (int position = 0; position < 6; ++position) {
+        if (selectedHeroes[static_cast<size_t>(position)] < 0) openPositions.append(position);
+    }
+
+    QHash<quint64, int> actionIndexes;
+    QVector<ActionMass> actions;
+    QVector<QVector<int>> targetsByAction;
+    for (int targetIndex = 0; targetIndex < targets_.size(); ++targetIndex) {
+        const Target &target = targets_[targetIndex];
         bool compatible = true;
         for (int position = 0; position < 6; ++position) {
             const int selected = selectedHeroes[static_cast<size_t>(position)];
@@ -227,32 +250,87 @@ Decision Strategy::decide(const QStringList &lineup, int tokensRemaining,
             }
         }
         if (!compatible) continue;
-        for (int position = 0; position < 6; ++position) {
-            if (selectedHeroes[static_cast<size_t>(position)] >= 0) continue;
+        for (int position: openPositions) {
             const int heroId = target.heroes[static_cast<size_t>(position)];
             const Hero &hero = heroes_[heroId];
             const int bucket = hero.faction * 4 + hero.stroke - 1;
-            const quint64 key = (static_cast<quint64>(bucket) << 32) |
-                                (static_cast<quint64>(position) << 24) |
-                                static_cast<quint32>(heroId);
-            ActionMass &mass = actions[key];
+            const quint64 key = actionKey(bucket, position, heroId);
+            auto iterator = actionIndexes.constFind(key);
+            int actionIndex;
+            if (iterator == actionIndexes.cend()) {
+                actionIndex = actions.size();
+                actionIndexes.insert(key, actionIndex);
+                ActionMass action;
+                action.hero = heroId;
+                action.position = position;
+                action.bucket = bucket;
+                actions.append(action);
+                targetsByAction.append(QVector<int>{});
+            } else {
+                actionIndex = iterator.value();
+            }
+            ActionMass &mass = actions[actionIndex];
             ++mass.mass;
             ++mass.count;
-            mass.hero = heroId;
-            mass.position = position;
+            targetsByAction[actionIndex].append(targetIndex);
+        }
+    }
+
+    // Level 2 has 366k possible target lineups. Raw compatible-target mass is
+    // useful, but it can prefer a pick whose remaining targets are concentrated
+    // in buckets that are unlikely to be drawn next. For each action, calculate
+    // the expected best compatible mass after one uniformly random next bucket.
+    // The factor 1/79 is common to all actions and therefore omitted.
+    const bool useNextValue = level_ == 2 && openPositions.size() > 1;
+    if (useNextValue) {
+        QVector<int> nextCounts(actions.size(), 0);
+        QVector<int> touchedActions;
+        touchedActions.reserve(actions.size());
+        for (int firstIndex = 0; firstIndex < actions.size(); ++firstIndex) {
+            const ActionMass &first = actions[firstIndex];
+            for (int targetIndex: targetsByAction[firstIndex]) {
+                const Target &target = targets_[targetIndex];
+                for (int nextPosition: openPositions) {
+                    if (nextPosition == first.position) continue;
+                    const int nextHero = target.heroes[static_cast<size_t>(nextPosition)];
+                    const Hero &hero = heroes_[nextHero];
+                    const int nextBucket = hero.faction * 4 + hero.stroke - 1;
+                    if (nextBucket == first.bucket) continue;
+                    const int nextIndex = actionIndexes.value(
+                            actionKey(nextBucket, nextPosition, nextHero), -1);
+                    if (nextIndex < 0) continue;
+                    if (nextCounts[nextIndex]++ == 0) touchedActions.append(nextIndex);
+                }
+            }
+
+            std::array<int, 80> bestNextByBucket{};
+            for (int nextIndex: touchedActions) {
+                const ActionMass &next = actions[nextIndex];
+                int &best = bestNextByBucket[static_cast<size_t>(next.bucket)];
+                best = std::max(best, nextCounts[nextIndex]);
+                nextCounts[nextIndex] = 0;
+            }
+            touchedActions.clear();
+            qint64 nextValue = 0;
+            for (int value: bestNextByBucket) nextValue += value;
+            actions[firstIndex].nextValue = nextValue;
         }
     }
 
     std::array<ActionMass, 80> bestByBucket{};
-    for (auto iterator = actions.cbegin(); iterator != actions.cend(); ++iterator) {
-        const int bucket = static_cast<int>((iterator.key() >> 32) & 0x7f);
-        const ActionMass &candidate = iterator.value();
-        ActionMass &current = bestByBucket[static_cast<size_t>(bucket)];
-        const bool better = candidate.mass > current.mass ||
-                            (candidate.mass == current.mass && candidate.count > current.count) ||
-                            (candidate.mass == current.mass && candidate.count == current.count &&
+    for (const ActionMass &candidate: actions) {
+        ActionMass &current = bestByBucket[static_cast<size_t>(candidate.bucket)];
+        const qint64 candidateValue = useNextValue ? candidate.nextValue : candidate.mass;
+        const qint64 currentValue = useNextValue ? current.nextValue : current.mass;
+        const bool better = candidateValue > currentValue ||
+                            (candidateValue == currentValue && candidate.mass > current.mass) ||
+                            (candidateValue == currentValue && candidate.mass == current.mass &&
+                             candidate.count > current.count) ||
+                            (candidateValue == currentValue && candidate.mass == current.mass &&
+                             candidate.count == current.count &&
                              (current.hero < 0 || heroes_[candidate.hero].name < heroes_[current.hero].name)) ||
-                            (candidate.mass == current.mass && candidate.count == current.count &&
+                            (candidateValue == currentValue && candidate.mass == current.mass &&
+                             candidate.count == current.count &&
                              candidate.hero == current.hero && candidate.position < current.position);
         if (better) current = candidate;
     }

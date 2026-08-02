@@ -5,6 +5,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStringList>
@@ -121,6 +122,18 @@ int main(int argc, char *argv[]) {
                 {"hero", sample.hero}, {"position", sample.positionName},
                 {"remainingTargets", sample.remainingTargets}
         });
+        if (level == 2) {
+            const QStringList lookAheadLineup{"李世民", "", "", "", "", ""};
+            const history::Decision lookAhead = strategy.decide(
+                    lookAheadLineup, 2, "三代·春秋", 1);
+            output.insert("lookAheadSampleDecision", QJsonObject{
+                    {"lineup", QJsonArray::fromStringList(lookAheadLineup)},
+                    {"bucket", "三代·春秋#1"},
+                    {"action", history::decisionTypeName(lookAhead.type)},
+                    {"hero", lookAhead.hero}, {"position", lookAhead.positionName},
+                    {"remainingTargets", lookAhead.remainingTargets}
+            });
+        }
         output.insert("ok", true);
         output.insert("command", "validate-data");
         output.insert("strategyPath", QDir::toNativeSeparators(strategyPath));

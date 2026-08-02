@@ -80,7 +80,13 @@ jobs:
       - name: Validate compiled runtime data
         shell: pwsh
         run: |
-          0..2 | ForEach-Object { ./build/bin/Release/auto_history.exe --validate-data --level $_ }
+          0..1 | ForEach-Object { ./build/bin/Release/auto_history.exe --validate-data --level $_ }
+          $level2 = ./build/bin/Release/auto_history.exe --validate-data --level 2 | ConvertFrom-Json
+          if ($level2.lookAheadSampleDecision.hero -ne '姬旦' -or
+              $level2.lookAheadSampleDecision.position -ne '丞相' -or
+              $level2.lookAheadSampleDecision.remainingTargets -ne 14818) {
+            throw 'Compiled Level 2 one-step look-ahead decision does not match the Python policy'
+          }
           ./build/bin/Release/auto_history.exe --validate-data --level 2 `
             --first-reroll-min-gain 7 --last-reroll-min-gain 9
 

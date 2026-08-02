@@ -15,6 +15,8 @@
 
 各 Level 会自动使用蒙特卡洛优化后的重转阈值。高级用户可通过 `--first-reroll-min-gain` 和 `--last-reroll-min-gain` 覆盖默认值；这两个选项仅供命令行使用，不在 GUI 中显示。
 
+v0.4.0 的 Level 2 会额外评估选人后的下一抽期望，在两份独立的 500 万局配对模拟中都优于上一版；Level 0/1 保持原策略。默认阈值仍为 Level 0 `100/100`、Level 1 `20/100`、Level 2 `8/8`。
+
 ## 包含内容
 
 - `history_ui.exe`：Level、无限循环、开始、结束和日志界面。
