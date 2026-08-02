@@ -186,6 +186,17 @@ target_link_libraries(history_auto PUBLIC flow_core Qt5::Core)
 set(HISTORY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin" CACHE PATH
         "Base directory for runnable binaries")
 
+# Keep the runtime policy in sync even when only the generated data changes
+# and the executable itself does not need to relink.
+add_custom_target(history_strategy_runtime
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+                "${HISTORY_OUTPUT_DIRECTORY}/$<CONFIG>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${HISTORY_STRATEGY_JSON}"
+                "${HISTORY_OUTPUT_DIRECTORY}/$<CONFIG>/strategy_policy.json"
+        VERBATIM)
+add_dependencies(history_strategy_runtime history_strategy)
+
 function(history_set_output target)
     set_target_properties(${target} PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${HISTORY_OUTPUT_DIRECTORY}/$<CONFIG>")
@@ -234,21 +245,16 @@ endif()
 
 add_executable(auto_history src/auto_history.cpp)
 target_link_libraries(auto_history PRIVATE history_auto)
-add_dependencies(auto_history history_strategy)
+add_dependencies(auto_history history_strategy_runtime)
 history_set_output(auto_history)
 history_stage_common_runtime(auto_history)
-add_custom_command(TARGET auto_history POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${HISTORY_STRATEGY_JSON}"
-                "$<TARGET_FILE_DIR:auto_history>/strategy_policy.json"
-        VERBATIM)
 
 add_executable(history_ui WIN32
         src/history_ui.cpp
         src/ui/history_window.cpp
         src/ui/history_window.h)
 target_link_libraries(history_ui PRIVATE history_auto Qt5::Widgets)
-add_dependencies(history_ui history_strategy)
+add_dependencies(history_ui history_strategy_runtime)
 history_set_output(history_ui)
 history_stage_common_runtime(history_ui)
 add_custom_command(TARGET history_ui POST_BUILD
@@ -261,7 +267,4 @@ add_custom_command(TARGET history_ui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${HISTORY_QT_PLUGINS_DIR}/platforms/qwindows$<$<CONFIG:Debug>:d>.dll"
                 "$<TARGET_FILE_DIR:history_ui>/platforms"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${HISTORY_STRATEGY_JSON}"
-                "$<TARGET_FILE_DIR:history_ui>/strategy_policy.json"
         VERBATIM)

@@ -10,7 +10,7 @@
 - 原始均分范围：86.72～88.24。
 - 升级前霸业值范围：95.0～95.9。
 - 触发后霸业值范围：98.7～99.9。
-- SHA-256：`65ac8fff75fb45bc0fa4c22ce5ecba5d74cc4f908c2a3a0e9e274cf47d906ae8`
+- SHA-256：`6b1715bf43c5388afd31cbec47df6f67f49be21f95437617defbca14a49c16bf`
 
 国策不进入普通模式千秋万代随机判定，所以 CSV 不把相同阵容机械复制为 16 行。任意一行与 16 条国策任意组合，概率仍保持不变。
 
@@ -22,13 +22,13 @@
 - 重转次数：2；只允许 `faction` 和 `stroke`。
 - 人物候选字典：1337 人、80 个阵营/笔画桶。
 - 可达策略状态：7203。
-- 文件 SHA-256：`464ed59d79d053d483aa64ea6fcbf07116b4974add639b7323426ad84b270fd1`
+- 文件 SHA-256：`56221d28f6233781827f82ae265dfd531b2c1e49586151b4a6e9f53007dff78a`
 
 策略文件由 `tools/generate_strategy.mjs` 直接解析 `appservice.app.js` 生成，不读取 `data/heroes.json`。生成时记录的来源如下：
 
 | 来源 | SHA-256 |
 | --- | --- |
 | `appservice.app.js` | `839ba1d25ffc0075614fb558c622ca3345f168125743937ecb8fdc1c667ed5e0` |
-| 目标 CSV | `65ac8fff75fb45bc0fa4c22ce5ecba5d74cc4f908c2a3a0e9e274cf47d906ae8` |
+| 目标 CSV | `6b1715bf43c5388afd31cbec47df6f67f49be21f95437617defbca14a49c16bf` |
 
 JSON 在仓库中使用紧凑格式以减小体积；格式化与否不会改变策略内容。游戏升级后应重新解析、穷举并复核这些数据。
