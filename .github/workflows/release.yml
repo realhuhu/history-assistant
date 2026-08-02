@@ -97,7 +97,7 @@ jobs:
         run: ./tools/package_release.ps1 -BuildDirectory ./build -OutputDirectory ./dist -Version $env:RELEASE_VERSION
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: history-assistant-${{ env.RELEASE_VERSION }}-windows-x64
           path: |

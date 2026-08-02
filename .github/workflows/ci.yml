@@ -96,7 +96,7 @@ jobs:
         run: ./tools/package_release.ps1 -BuildDirectory ./build -OutputDirectory ./dist -Version "ci-${{ github.sha }}"
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: history-assistant-windows-x64
           path: |
