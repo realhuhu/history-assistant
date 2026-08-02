@@ -54,7 +54,7 @@ jobs:
           arch: x64
 
       - name: Cache OpenCV and ONNX Runtime
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.DEPS_DIR }}
           key: windows-x64-opencv-4.10.0-onnxruntime-1.20.1-v1
