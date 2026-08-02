@@ -14,8 +14,9 @@
 
 - 识别唯一的 `WeChatAppEx / 历史大乱斗 / Chrome_RenderWidgetHostHWND` 窗口。
 - 使用 `PrintWindow` 截图、RapidOCR 识别文本和文本框，再发送窗口消息点击、滚动与拖动。
+- 所有关键点击都采用“点击—后台截图/OCR验证—限时重试”，不会因一次窗口消息未生效就立即中断。
 - 支持三级目标：仅 50%、50% 或 10%、全部可能触发千秋万代的 50%/10%/3% 阵容。
-- 按成功概率加权的兼容阵容数量判断选人、只转阵营、只转笔画或放弃本局。
+- 按当前 Level 下等权的可行阵容数量判断选人、只转阵营、只转笔画或放弃本局。
 - OCR 对生僻字误识别提供保守纠错：只有当前阵营/笔画候选池中存在唯一最近人物时才点击。
 - 每个完整结算页面都会截图保存到 `output/`；可在界面勾选无限循环，让程序在命中千秋万代后继续运行。
 - `history_ui.exe` 提供 Level 下拉框、无限循环复选框、开始/结束按钮和日志区；`auto_history.exe` 适合脚本运行。
@@ -114,7 +115,7 @@
 | 1 | 50%、10% | 15,116 |
 | 2 | 50%、10%、3% | 366,361 |
 
-Level 越高越容易完成一套可结算阵容，但单套阵容触发“千秋万代”的概率下限也会从 50% 降到 3%。策略在同一 Level 内按最终成功概率加权，优先保留成功概率总量更高的后续阵容。
+Level 越高越容易完成一套可结算阵容，但单套阵容触发“千秋万代”的概率下限也会从 50% 降到 3%。v0.3.0 起，同一 Level 内的目标阵容等权；运行策略和参数优化均以“正常完成该 Level 接受的任一阵容”的概率为目标。
 
 ## 数据来源与可复现性
 
@@ -123,9 +124,9 @@ Level 越高越容易完成一套可结算阵容，但单套阵容触发“千�
 - [data/普通模式千秋万代50%组合_不含国策.csv](data/普通模式千秋万代50%组合_不含国策.csv)：供人阅读和分析的 323 套阵容。
 - [data/ordinary_mode_targets.csv.gz](data/ordinary_mode_targets.csv.gz)：366,361 套完整穷举结果的确定性压缩数据。
 - [data/strategy_policy.json](data/strategy_policy.json)：程序直接加载的三级紧凑目标索引与 OCR 候选字典。
-- [tools/strategy.py](tools/strategy.py)：使用 Python 标准库生成并校验策略；直接解析用户自行取得的 `appservice.app.js`，不读取 `heroes.json`。
+- [tools/strategy.py](tools/strategy.py)：使用 Python 标准库生成、校验和蒙特卡洛优化策略；直接解析用户自行取得的 `appservice.app.js`，不读取 `heroes.json`。
 
-数据文件的来源哈希、结构和生成假设记录在 [data/README.md](data/README.md)。游戏更新后数据可能失效，应使用新版源码重新审计，而不是继续信任旧策略。
+数据文件的来源哈希、结构和生成假设记录在 [data/README.md](data/README.md)，默认参数的实验设计与结果见 [docs/strategy-tuning.md](docs/strategy-tuning.md)。游戏更新后数据可能失效，应使用新版源码重新审计，而不是继续信任旧策略。
 
 ## 直接使用
 
@@ -145,11 +146,29 @@ auto_history.exe
 auto_history.exe --level 1 --max-games 20
 auto_history.exe --level 2 --loop
 auto_history.exe --level 2 --loop --output .\output --artifacts .\logs
+auto_history.exe --level 2 --first-reroll-min-gain 8 --last-reroll-min-gain 8
 auto_history.exe --validate-data --level 0
 auto_history.exe --help
 ```
 
 GUI 中的无限循环复选框与命令行的 `--loop` 只改变成功后的行为：未开启时命中“千秋万代”即保留结果并退出；开启后保存截图并点击“再战一局”，持续运行到用户停止或达到 `--max-games`。未命中的完整对局无论是否开启该选项都会继续下一局。`history_ui.exe --level 1 --loop` 仍可用于设置界面控件的初始值。
+
+### 重转策略参数
+
+两个参数只通过命令行设置，GUI 不展示对应控件：
+
+- `--first-reroll-min-gain`：剩余 2 次机会时，重转的平均可行目标数相对直接选人的最低倍率。
+- `--last-reroll-min-gain`：剩余 1 次机会时使用的同类倍率。数值越高，策略越倾向保留重转机会并直接选人。
+
+使用训练、验证、独立测试三段蒙特卡洛搜索得到的默认值如下。成功率指从空阵容开始，最终正常填满六个位置且阵容属于当前 Level 目标集合的概率；不包含 OCR/点击失败、分享失败和最后的 50%/10%/3% 随机触发。
+
+| Level | 第一次阈值 | 最后一次阈值 | 独立测试 | 默认策略完成率 | 旧 `1/1` 完成率 | 相对提升 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 100 | 100 | 5,000,000 局 | 0.00114% | 0.00058% | 96.6% |
+| 1 | 20 | 100 | 1,000,000 局 | 0.0160% | 0.0101% | 58.4% |
+| 2 | 8 | 8 | 3,000,000 局 | 0.1701% | 0.0805% | 111.3% |
+
+默认参数会随 `--level` 自动加载；通常无需手工指定。高级用户可以在启动 `auto_history.exe` 或 `history_ui.exe` 时覆盖它们，例如 `history_ui.exe --level 2 --first-reroll-min-gain 8 --last-reroll-min-gain 8`，但界面仍只显示 Level、循环、开始、结束和日志。
 
 默认日志只显示当前局数、每次抽签识别出的阵营/笔画、已有阵容、剩余重转、是否继续和原因。添加 `--verbose` 可输出逐动作 JSON 诊断。
 
@@ -195,6 +214,7 @@ python tools\strategy.py generate `
   --out 'strategy_policy.json'
 
 python tools\strategy.py validate
+python tools\strategy.py monte-carlo --level 2 --jobs 4
 ```
 
 生成过程直接解析 `appservice.app.js` 内嵌的运行时人物与阵营模块，将完整穷举数据编码为人物索引，并记录三个 Level 的概率档与数量。运行时只允许“选人、只转阵营、只转笔画、重新开始”，不会生成界面不存在的整轮重转动作。
@@ -220,7 +240,7 @@ tools/*.ps1              CI 依赖准备与 Release 打包
 - 不支持小程序窗口最小化后的无效截图，也不适配切换到其他 Windows 虚拟桌面后继续运行。
 - OCR 和页面状态依赖当前游戏文案与布局；游戏更新可能导致误识别或安全停止。
 - 分享奖励是否到账由小程序决定，项目不绕过服务端限制。
-- v0.2.0 使用“最终成功概率加权的兼容目标数量”作运行时决策指标；它能处理 36 万套目标，但不宣称是全局数学最优策略。
+- v0.3.0 使用等权兼容目标数量与蒙特卡洛阈值调优；它能处理 36 万套目标，但仍是高效启发式策略，不宣称是全局数学最优策略。
 - 三档阵容集合是特定 `appservice.app.js` 版本的派生研究数据，不承诺长期有效。
 
 ## 贡献与许可

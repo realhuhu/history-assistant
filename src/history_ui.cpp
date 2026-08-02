@@ -5,6 +5,27 @@
 #include <QMessageBox>
 #include <QStringList>
 
+#include <cmath>
+
+namespace {
+
+bool gainOption(const QStringList &arguments, const QString &name,
+                double *value, QString *error) {
+    const int index = arguments.indexOf("--" + name);
+    if (index < 0) return true;
+    bool ok = false;
+    const double parsed = index + 1 < arguments.size()
+                          ? arguments[index + 1].toDouble(&ok) : -1;
+    if (!ok || !std::isfinite(parsed) || parsed < 0 || parsed > 100) {
+        if (error) *error = "--" + name + " 必须是 0 到 100 之间的有限数值";
+        return false;
+    }
+    *value = parsed;
+    return true;
+}
+
+} // namespace
+
 int main(int argc, char *argv[]) {
     QApplication application(argc, argv);
     application.setApplicationName("history_ui");
@@ -22,7 +43,17 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    HistoryWindow window(level, arguments.contains("--loop"));
+    double firstRerollMinGain = -1;
+    double lastRerollMinGain = -1;
+    QString parameterError;
+    if (!gainOption(arguments, "first-reroll-min-gain", &firstRerollMinGain, &parameterError) ||
+        !gainOption(arguments, "last-reroll-min-gain", &lastRerollMinGain, &parameterError)) {
+        QMessageBox::critical(nullptr, "参数错误", parameterError);
+        return 1;
+    }
+
+    HistoryWindow window(level, arguments.contains("--loop"),
+                         firstRerollMinGain, lastRerollMinGain);
     window.show();
     return application.exec();
 }

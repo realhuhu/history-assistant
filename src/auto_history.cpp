@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QStringList>
 
+#include <cmath>
 #include <cstdio>
 
 namespace {
@@ -48,6 +49,19 @@ bool intOption(const QStringList &arguments, const QString &name, int *value, QS
     return true;
 }
 
+bool doubleOption(const QStringList &arguments, const QString &name, double *value, QString *error) {
+    const QString raw = valueOption(arguments, name);
+    if (raw.isEmpty()) return true;
+    bool ok = false;
+    const double parsed = raw.toDouble(&ok);
+    if (!ok || !std::isfinite(parsed) || parsed < 0 || parsed > 100) {
+        if (error) *error = "参数 --" + name + " 必须是 0 到 100 之间的有限数值";
+        return false;
+    }
+    *value = parsed;
+    return true;
+}
+
 int fail(int exitCode, const QString &message) {
     emitJson({{"ok", false}, {"exitCode", exitCode}, {"error", message}});
     const QByteArray diagnostic = (message + '\n').toUtf8();
@@ -69,8 +83,12 @@ int main(int argc, char *argv[]) {
     if (arguments.contains("--help")) {
         emitJson({
                 {"ok", true}, {"command", "help"},
-                {"usage", "auto_history.exe [--level 0|1|2] [--loop] [--output dir] [--strategy path] [--models dir] [--artifacts dir] [--max-games n] [--no-pick] [--verbose]"},
+                {"usage", "auto_history.exe [--level 0|1|2] [--first-reroll-min-gain n] [--last-reroll-min-gain n] [--loop] [--output dir] [--strategy path] [--models dir] [--artifacts dir] [--max-games n] [--no-pick] [--verbose]"},
                 {"levels", QJsonObject{{"0", "仅50%"}, {"1", "50%或10%"}, {"2", "50%/10%/3%"}}},
+                {"rerollParameters", QJsonObject{
+                        {"first-reroll-min-gain", "剩余2次时，刷新预期收益/直接选人收益的最低倍率"},
+                        {"last-reroll-min-gain", "剩余1次时，刷新预期收益/直接选人收益的最低倍率"}
+                }},
                 {"validation", "auto_history.exe --validate-data [--level 0|1|2]"}
         });
         return 0;
@@ -84,6 +102,13 @@ int main(int argc, char *argv[]) {
     }
     history::Strategy strategy;
     if (!strategy.load(strategyPath, level, &error)) return fail(5, error);
+    history::RerollParameters rerollParameters = strategy.rerollParameters();
+    if (!doubleOption(arguments, "first-reroll-min-gain", &rerollParameters.firstMinGain, &error) ||
+        !doubleOption(arguments, "last-reroll-min-gain", &rerollParameters.lastMinGain, &error) ||
+        !strategy.setRerollParameters(
+                rerollParameters.firstMinGain, rerollParameters.lastMinGain, &error)) {
+        return fail(1, error);
+    }
     if (arguments.contains("--validate-data")) {
         QJsonObject output = strategy.metadata();
         QStringList emptyLineup;
@@ -125,6 +150,8 @@ int main(int argc, char *argv[]) {
                 {"ok", result.ok}, {"achieved", result.achieved},
                 {"gamesStarted", result.gamesStarted}, {"gamesCompleted", result.gamesCompleted},
                 {"successes", result.successes}, {"level", level},
+                {"firstRerollMinGain", rerollParameters.firstMinGain},
+                {"lastRerollMinGain", rerollParameters.lastMinGain},
                 {"loop", options.continueAfterSuccess}, {"error", result.error}
         });
     } else {

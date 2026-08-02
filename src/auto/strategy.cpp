@@ -6,6 +6,7 @@
 #include <QJsonValue>
 
 #include <algorithm>
+#include <cmath>
 
 namespace history {
 
@@ -38,6 +39,8 @@ bool Strategy::load(const QString &path, int level, QString *error) {
     heroes_.clear();
     targets_.clear();
     targetKeys_.clear();
+    metadata_ = {};
+    rerollParameters_ = {};
 
     if (level < 0 || level > 2) {
         if (error) *error = "level 必须是 0、1 或 2";
@@ -56,7 +59,7 @@ bool Strategy::load(const QString &path, int level, QString *error) {
     }
     const QJsonObject root = document.object();
     if (root.value("schemaVersion").toInt() != 2) {
-        if (error) *error = "不支持的策略schemaVersion（v0.2.0 需要 schema 2）";
+        if (error) *error = "不支持的策略schemaVersion（当前版本需要 schema 2）";
         return false;
     }
     const QJsonObject assumptions = root.value("assumptions").toObject();
@@ -129,7 +132,6 @@ bool Strategy::load(const QString &path, int level, QString *error) {
         if (minimumLevel > level_) continue;
 
         Target target;
-        target.probabilityPercent = probability;
         for (int position = 0; position < 6; ++position) {
             const int heroId = encoded[position].toInt(-1);
             if (heroId < 0 || heroId >= heroes_.size()) {
@@ -161,9 +163,16 @@ bool Strategy::load(const QString &path, int level, QString *error) {
                 .arg(level_).arg(expectedTargets).arg(targets_.size());
         return false;
     }
-    if (root.value("strategy").toObject().value("algorithm").toString() !=
-        "weighted-compatible-targets-v1") {
+    const QJsonObject strategy = root.value("strategy").toObject();
+    if (strategy.value("algorithm").toString() != "compatible-target-count-v3") {
         if (error) *error = "不支持的策略算法";
+        return false;
+    }
+    const QJsonObject levelParameters = strategy.value("rerollParameters").toObject()
+            .value("defaultsByLevel").toObject().value(QString::number(level_)).toObject();
+    if (!setRerollParameters(
+                levelParameters.value("firstMinGain").toDouble(-1),
+                levelParameters.value("lastMinGain").toDouble(-1), error)) {
         return false;
     }
 
@@ -175,7 +184,11 @@ bool Strategy::load(const QString &path, int level, QString *error) {
             {"targetCount", targets_.size()},
             {"targetDescription", targetDescription()},
             {"heroCount", heroes_.size()},
-            {"algorithm", "weighted-compatible-targets-v1"}
+            {"algorithm", "compatible-target-count-v3"},
+            {"rerollParameters", QJsonObject{
+                    {"firstMinGain", rerollParameters_.firstMinGain},
+                    {"lastMinGain", rerollParameters_.lastMinGain}
+            }}
     };
     loaded_ = true;
     return true;
@@ -223,7 +236,7 @@ Decision Strategy::decide(const QStringList &lineup, int tokensRemaining,
                                 (static_cast<quint64>(position) << 24) |
                                 static_cast<quint32>(heroId);
             ActionMass &mass = actions[key];
-            mass.mass += target.probabilityPercent;
+            ++mass.mass;
             ++mass.count;
             mass.hero = heroId;
             mass.position = position;
@@ -262,12 +275,16 @@ Decision Strategy::decide(const QStringList &lineup, int tokensRemaining,
     const qint64 factionScaled = factionMass * 3;
     const qint64 strokeScaled = strokeMass * 19;
     const qint64 pickScaled = pick.mass * 57;
-    if (tokensRemaining > 0 && factionScaled > pickScaled && factionScaled >= strokeScaled) {
+    const double minimumGain = tokensRemaining == 2
+                               ? rerollParameters_.firstMinGain
+                               : rerollParameters_.lastMinGain;
+    const long double minimumPickMass = static_cast<long double>(pickScaled) * minimumGain;
+    if (tokensRemaining > 0 && factionScaled > minimumPickMass && factionScaled >= strokeScaled) {
         Decision decision;
         decision.type = DecisionType::RerollFaction;
         return decision;
     }
-    if (tokensRemaining > 0 && strokeScaled > pickScaled && strokeScaled > factionScaled) {
+    if (tokensRemaining > 0 && strokeScaled > minimumPickMass && strokeScaled > factionScaled) {
         Decision decision;
         decision.type = DecisionType::RerollStroke;
         return decision;
@@ -291,6 +308,22 @@ bool Strategy::isTargetLineup(const QStringList &lineup) const {
 }
 
 bool Strategy::isLoaded() const { return loaded_; }
+bool Strategy::setRerollParameters(double firstMinGain, double lastMinGain, QString *error) {
+    if (!std::isfinite(firstMinGain) || !std::isfinite(lastMinGain) ||
+        firstMinGain < 0 || firstMinGain > 100 || lastMinGain < 0 || lastMinGain > 100) {
+        if (error) *error = "重转收益倍率必须是 0 到 100 之间的有限数值";
+        return false;
+    }
+    rerollParameters_.firstMinGain = firstMinGain;
+    rerollParameters_.lastMinGain = lastMinGain;
+    if (!metadata_.isEmpty()) {
+        metadata_.insert("rerollParameters", QJsonObject{
+                {"firstMinGain", firstMinGain}, {"lastMinGain", lastMinGain}
+        });
+    }
+    return true;
+}
+RerollParameters Strategy::rerollParameters() const { return rerollParameters_; }
 QStringList Strategy::positions() const { return positions_; }
 QStringList Strategy::factions() const { return factions_; }
 QString Strategy::strokeText(int stroke) const { return strokeText_.value(stroke); }

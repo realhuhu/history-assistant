@@ -316,14 +316,104 @@ bool Controller::clickPoint(QPoint point, const QString &label, QString *error) 
 }
 
 bool Controller::clickText(const Snapshot &snapshot, const QString &text,
-                           QString *error, int minY, int maxY) {
-    if (const flow::OcrToken *token = findText(snapshot, text, minY, maxY)) {
+                           QString *error, int minY, int maxY, bool exact) {
+    if (const flow::OcrToken *token = findText(snapshot, text, minY, maxY, exact)) {
         return clickPoint(token->center, text, error);
     }
     const QString key = normalized(text);
     if (rememberedPoints_.contains(key)) return clickPoint(rememberedPoints_.value(key), text + "(memory)", error);
     if (error) *error = "OCR中未找到可点击文本：" + text;
     return false;
+}
+
+bool Controller::repeatActionUntil(
+        Snapshot *snapshot, const QString &label,
+        const std::function<bool(const Snapshot &, QString *)> &action,
+        const std::function<bool(const Snapshot &)> &predicate,
+        int timeoutMs, int retryIntervalMs, QString *error) {
+    Snapshot current = snapshot ? *snapshot : scan();
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(1, timeoutMs));
+    retryIntervalMs = std::max(180, retryIntervalMs);
+    QString lastError;
+    int attempts = 0;
+
+    while (!stopRequested_ && std::chrono::steady_clock::now() < deadline) {
+        if (current.ok && predicate(current)) {
+            emitEvent("click_until_satisfied", {{"label", label}, {"attempts", attempts}});
+            if (snapshot) *snapshot = std::move(current);
+            return true;
+        }
+        if (!current.ok) {
+            lastError = current.error;
+            pauseMs(180);
+            current = scan();
+            continue;
+        }
+
+        QString actionError;
+        const bool sent = action(current, &actionError);
+        if (sent) ++attempts;
+        if (!sent && !actionError.isEmpty()) lastError = actionError;
+        emitEvent("click_until_attempt", {
+                {"label", label}, {"attempt", attempts}, {"sent", sent},
+                {"error", actionError}
+        });
+
+        const auto observeUntil = std::min(
+                deadline, std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(retryIntervalMs));
+        while (!stopRequested_ && std::chrono::steady_clock::now() < observeUntil) {
+            pauseMs(180);
+            Snapshot observed = scan();
+            if (!observed.ok) {
+                lastError = observed.error;
+                continue;
+            }
+            current = std::move(observed);
+            if (predicate(current)) {
+                emitEvent("click_until_satisfied", {{"label", label}, {"attempts", attempts}});
+                if (snapshot) *snapshot = std::move(current);
+                return true;
+            }
+        }
+    }
+
+    if (error) {
+        if (stopRequested_) {
+            *error = "收到停止请求";
+        } else {
+            *error = QString("重复操作“%1”%2次后仍未检测到预期状态")
+                    .arg(label).arg(attempts);
+            if (!lastError.isEmpty()) *error += "；最后错误：" + lastError;
+        }
+    }
+    return false;
+}
+
+bool Controller::clickPointUntil(
+        Snapshot *snapshot, QPoint point, const QString &label,
+        const std::function<bool(const Snapshot &)> &predicate,
+        int timeoutMs, int retryIntervalMs, QString *error) {
+    return repeatActionUntil(
+            snapshot, label,
+            [this, point, label](const Snapshot &, QString *actionError) {
+                return clickPoint(point, label, actionError);
+            },
+            predicate, timeoutMs, retryIntervalMs, error);
+}
+
+bool Controller::clickTextUntil(
+        Snapshot *snapshot, const QString &text,
+        const std::function<bool(const Snapshot &)> &predicate,
+        int timeoutMs, int retryIntervalMs, QString *error,
+        int minY, int maxY, bool exact) {
+    return repeatActionUntil(
+            snapshot, text,
+            [this, text, minY, maxY, exact](const Snapshot &page, QString *actionError) {
+                return clickText(page, text, actionError, minY, maxY, exact);
+            },
+            predicate, timeoutMs, retryIntervalMs, error);
 }
 
 QPoint Controller::scaledPoint(int x, int y) const {
@@ -345,78 +435,46 @@ QPoint Controller::positionPoint(int position, const Snapshot &snapshot) const {
 
 bool Controller::ensureHome(Snapshot *snapshot, QString *error) {
     Snapshot current = scan();
-    if (current.ok && classify(current) == PageKind::Home) {
+    if (current.ok && contains(current, "普通模式")) {
         if (snapshot) *snapshot = std::move(current);
         return true;
     }
-    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
-        if (!clickPoint(scaledPoint(21, 41), "返回首页", error)) return false;
-        if (waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Home; },
-                    1800, &current, nullptr)) {
-            if (snapshot) *snapshot = std::move(current);
-            return true;
-        }
-    }
-    if (error) *error = "连续三次未能返回普通模式首页";
-    return false;
+    if (!clickPointUntil(
+                &current, scaledPoint(21, 41), "返回首页",
+                [this](const Snapshot &page) { return contains(page, "普通模式"); },
+                6500, 900, error)) return false;
+    if (snapshot) *snapshot = std::move(current);
+    return true;
 }
 
 bool Controller::enterNormalMode(Snapshot *snapshot, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
-    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
-        if (classify(current) == PageKind::Game) {
-            if (snapshot) *snapshot = std::move(current);
-            return true;
-        }
-        if (classify(current) != PageKind::Home) {
-            if (!ensureHome(&current, error)) return false;
-        }
-        if (!clickText(current, "普通模式", error)) return false;
-        if (waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Game; },
-                    2500, &current, nullptr)) {
-            if (snapshot) *snapshot = std::move(current);
-            return true;
-        }
-        current = scan();
+    if (contains(current, "组建朝堂")) {
+        if (snapshot) *snapshot = std::move(current);
+        return true;
     }
-    if (error) *error = "连续三次点击“普通模式”后页面未进入组建朝堂";
-    return false;
+    if (classify(current) != PageKind::Home && !ensureHome(&current, error)) return false;
+    if (!clickTextUntil(
+                &current, "普通模式",
+                [this](const Snapshot &page) { return contains(page, "组建朝堂"); },
+                8000, 900, error)) return false;
+    if (snapshot) *snapshot = std::move(current);
+    return true;
 }
 
 bool Controller::startFirstDraw(Snapshot *snapshot, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
-    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
-        if (contains(current, "请选择1位人才点击入朝") && parseBucket(current, nullptr, nullptr)) {
-            if (snapshot) *snapshot = std::move(current);
-            return true;
-        }
-        const flow::OcrToken *draw = findText(current, "抽", 175, 270, true);
-        if (!draw) {
-            if (error) *error = "未找到第一签“抽”按钮";
-            return false;
-        }
-        if (!clickPoint(draw->center, "抽", error)) return false;
-        if (waitFor([this](const Snapshot &page) {
-                QString faction;
-                int stroke = 0;
-                return contains(page, "请选择1位人才点击入朝") && parseBucket(page, &faction, &stroke);
-            }, 8500, &current, nullptr)) {
-            if (snapshot) *snapshot = std::move(current);
-            return true;
-        }
-        current = scan();
-    }
-    if (error) *error = "连续三次未能完成第一签转盘";
-    return false;
-}
-
-bool Controller::waitForReadyWheel(Snapshot *snapshot, QString *error) {
-    return waitFor([this](const Snapshot &page) {
-        QString faction;
-        int stroke = 0;
-        return classify(page) == PageKind::Game && contains(page, "请选择1位人才点击入朝") &&
-               parseBucket(page, &faction, &stroke);
-    }, 8500, snapshot, error);
+    if (!clickTextUntil(
+                &current, "抽",
+                [this](const Snapshot &page) {
+                    QString faction;
+                    int stroke = 0;
+                    return contains(page, "请选择1位人才点击入朝") &&
+                           parseBucket(page, &faction, &stroke);
+                },
+                27000, 2400, error, 175, 270, true)) return false;
+    if (snapshot) *snapshot = std::move(current);
+    return true;
 }
 
 bool Controller::parseBucket(const Snapshot &snapshot, QString *faction, int *stroke) const {
@@ -541,23 +599,50 @@ Controller::HeroPickOutcome Controller::findAndPickHero(const Decision &decision
             }
             emitEvent("hero_found", {{"hero", decision.hero}, {"page", pageIndex},
                                       {"point", pointJson(hero->center)}});
-            if (!clickPoint(hero->center, "选择人物:" + decision.hero, error)) return HeroPickOutcome::Fatal;
-            pauseMs(250);
-            Snapshot selected = scan();
-            if (!selected.ok) {
-                if (error) *error = selected.error;
-                return HeroPickOutcome::Fatal;
-            }
-            if (contains(selected, "点击上方高亮位置") ||
-                (!contains(selected, "抽下一签") && !contains(selected, "六位齐备"))) {
-                const QPoint slotPoint = positionPoint(decision.position, selected);
-                if (slotPoint.isNull() || !clickPoint(slotPoint, "放入位置:" + decision.positionName, error)) {
-                    return HeroPickOutcome::Fatal;
-                }
-            }
-            if (!waitFor([this](const Snapshot &page) {
-                    return contains(page, "抽下一签") || contains(page, "六位齐备") || contains(page, "选择国策");
-                }, 2600, &selected, error)) return HeroPickOutcome::Fatal;
+            const QPoint fallbackHeroPoint = hero->center;
+            Snapshot selected = current;
+            const auto pickCompleted = [this](const Snapshot &page) {
+                return contains(page, "抽下一签") || contains(page, "六位齐备") ||
+                       contains(page, "选择国策");
+            };
+            if (!repeatActionUntil(
+                        &selected, "选择人物“" + decision.hero + "”并放入" + decision.positionName,
+                        [this, &decision, expectedFaction, expectedStroke, fallbackHeroPoint, pickCompleted]
+                        (const Snapshot &page, QString *actionError) {
+                            if (pickCompleted(page)) return true;
+                            if (contains(page, "点击上方高亮位置")) {
+                                const QPoint slotPoint = positionPoint(decision.position, page);
+                                if (slotPoint.isNull()) {
+                                    if (actionError) *actionError = "无法确定入朝位置：" + decision.positionName;
+                                    return false;
+                                }
+                                return clickPoint(slotPoint, "放入位置:" + decision.positionName, actionError);
+                            }
+
+                            QPoint heroPoint = fallbackHeroPoint;
+                            const int minY = qRound(415 * page.height / 780.0);
+                            const int maxY = qRound(718 * page.height / 780.0);
+                            if (const flow::OcrToken *retryHero = findHeroText(
+                                        page, decision.hero, expectedFaction, expectedStroke,
+                                        minY, maxY)) {
+                                heroPoint = retryHero->center;
+                            }
+                            if (!clickPoint(heroPoint, "选择人物:" + decision.hero, actionError)) return false;
+                            pauseMs(180);
+                            Snapshot afterHero = scan();
+                            if (!afterHero.ok) {
+                                if (actionError) *actionError = afterHero.error;
+                                return false;
+                            }
+                            if (pickCompleted(afterHero)) return true;
+                            const QPoint slotPoint = positionPoint(decision.position, afterHero);
+                            if (slotPoint.isNull()) {
+                                if (actionError) *actionError = "无法确定入朝位置：" + decision.positionName;
+                                return false;
+                            }
+                            return clickPoint(slotPoint, "放入位置:" + decision.positionName, actionError);
+                        },
+                        pickCompleted, 7000, 650, error)) return HeroPickOutcome::Fatal;
             slots_[decision.position] = decision.hero;
             emitEvent("hero_picked", {
                     {"hero", decision.hero}, {"position", decision.positionName},
@@ -617,22 +702,20 @@ bool Controller::acquireShareReroll(Snapshot *snapshot, QString *error) {
     for (const flow::WindowInfo &window: flow::enumerateTopLevelWindows(popupFilter)) existing.insert(window.hwnd);
 
     const HWND foregroundBeforeShare = GetForegroundWindow();
-    if (!clickText(current, "分享给好友", error, 190, 270)) return false;
     HWND popup = nullptr;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!stopRequested_ && std::chrono::steady_clock::now() < deadline && !popup) {
-        for (const flow::WindowInfo &window: flow::enumerateTopLevelWindows(popupFilter)) {
-            if (!existing.contains(window.hwnd) && window.title == "微信发送给") {
-                popup = window.hwnd;
-                break;
-            }
-        }
-        if (!popup) pauseMs(100);
-    }
-    if (!popup) {
-        if (error) *error = "分享操作后未发现本次新建的“微信发送给”窗口";
-        return false;
-    }
+    if (!clickTextUntil(
+                &current, "分享给好友",
+                [&popup, &popupFilter, &existing](const Snapshot &) {
+                    for (const flow::WindowInfo &window:
+                         flow::enumerateTopLevelWindows(popupFilter)) {
+                        if (!existing.contains(window.hwnd) && window.title == "微信发送给") {
+                            popup = window.hwnd;
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                6000, 700, error, 190, 270)) return false;
     const flow::WindowInfo popupInfo = flow::inspectWindow(popup);
     if (popupInfo.title != "微信发送给") {
         if (error) *error = "分享窗口标题严格校验失败";
@@ -654,8 +737,8 @@ bool Controller::acquireShareReroll(Snapshot *snapshot, QString *error) {
                                       {"process", popupInfo.processName},
                                       {"foregroundRestored", GetForegroundWindow() == foregroundBeforeShare}});
     if (!waitFor([this](const Snapshot &page) {
-            return classify(page) == PageKind::Game && contains(page, "免费重转1次");
-        }, 3000, &current, error)) return false;
+            return contains(page, "免费重转1次");
+        }, 5000, &current, error)) return false;
     if (snapshot) *snapshot = std::move(current);
     return true;
 }
@@ -669,46 +752,73 @@ bool Controller::performReroll(DecisionType type, Snapshot *snapshot, QString *e
     if (rerollsUsed_ == 1 && !shareUsed_) {
         if (!acquireShareReroll(&current, error)) return false;
     }
+    if (!contains(current, "免费重转1次")) {
+        if (!waitFor([this](const Snapshot &page) {
+                    return contains(page, "免费重转1次");
+                }, 3500, &current, error)) return false;
+    }
+    QString previousFaction;
+    int previousStroke = 0;
+    if (!parseBucket(current, &previousFaction, &previousStroke)) {
+        if (error) *error = "重转前无法确认当前阵营和笔画";
+        return false;
+    }
+    const cv::Mat before = current.image.clone();
     const QString button = type == DecisionType::RerollFaction ? "只转阵营" : "只转笔画";
-    if (!clickText(current, button, error, 190, 270)) return false;
+    const auto rerollCompleted = [this, &before](const Snapshot &page) {
+        QString faction;
+        int stroke = 0;
+        return contains(page, "请选择1位人才点击入朝") &&
+               parseBucket(page, &faction, &stroke) &&
+               !contains(page, "免费重转1次") && imagesDiffer(before, page.image);
+    };
+    if (!repeatActionUntil(
+                &current, button,
+                [this, button, previousFaction, previousStroke]
+                (const Snapshot &page, QString *actionError) {
+                    QString faction;
+                    int stroke = 0;
+                    const bool stillReady = contains(page, "请选择1位人才点击入朝") &&
+                                            parseBucket(page, &faction, &stroke);
+                    // A reroll is not idempotent. Retry only while OCR still
+                    // confirms the same ready wheel and the free token is
+                    // visibly unspent; once accepted, poll without clicking.
+                    if (!stillReady || !contains(page, "免费重转1次") ||
+                        faction != previousFaction || stroke != previousStroke) {
+                        return false;
+                    }
+                    return clickText(page, button, actionError, 190, 270);
+                },
+                rerollCompleted, 22000, 900, error)) return false;
     ++rerollsUsed_;
     emitEvent("reroll", {{"type", decisionTypeName(type)}, {"used", rerollsUsed_},
                           {"remaining", 2 - rerollsUsed_}});
-    if (!waitForReadyWheel(&current, error)) return false;
     if (snapshot) *snapshot = std::move(current);
     return true;
 }
 
 bool Controller::drawNext(Snapshot *snapshot, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
-    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
-        if (contains(current, "请选择1位人才点击入朝") && parseBucket(current, nullptr, nullptr)) {
-            if (snapshot) *snapshot = std::move(current);
-            return true;
-        }
-        if (!clickText(current, "抽下一签", error, 170, 280)) return false;
-        if (waitForReadyWheel(&current, nullptr)) {
-            if (snapshot) *snapshot = std::move(current);
-            return true;
-        }
-        current = scan();
-    }
-    if (error) *error = "连续三次点击“抽下一签”后转盘未完成";
-    return false;
+    if (!clickTextUntil(
+                &current, "抽下一签",
+                [this](const Snapshot &page) {
+                    QString faction;
+                    int stroke = 0;
+                    return contains(page, "请选择1位人才点击入朝") &&
+                           parseBucket(page, &faction, &stroke);
+                },
+                27000, 2400, error, 170, 280)) return false;
+    if (snapshot) *snapshot = std::move(current);
+    return true;
 }
 
 bool Controller::choosePolicy(Snapshot *snapshot, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
-    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
-        if (classify(current) == PageKind::Policy) break;
-        if (!clickText(current, "选择国策", error)) return false;
-        if (waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Policy; },
-                    2500, &current, nullptr)) break;
-        current = scan();
-    }
     if (classify(current) != PageKind::Policy) {
-        if (error) *error = "连续三次未进入国策页";
-        return false;
+        if (!clickTextUntil(
+                    &current, "选择国策",
+                    [this](const Snapshot &page) { return contains(page, "选择治国方略"); },
+                    8000, 900, error)) return false;
     }
 
     const flow::OcrToken *policy = findText(current, "无为而治");
@@ -722,19 +832,30 @@ bool Controller::choosePolicy(Snapshot *snapshot, QString *error) {
         current = scan();
         policy = findText(current, "无为而治");
     }
-    if (!policy || !clickPoint(policy->center, "无为而治", error)) {
-        if (error && error->isEmpty()) *error = "国策页未找到“无为而治”";
+    if (!policy) {
+        if (error) *error = "国策页未找到“无为而治”";
         return false;
     }
-    pauseMs(220);
-    current = scan();
-    if (!current.ok) {
-        if (error) *error = current.error;
-        return false;
-    }
-    if (!clickText(current, "确认方略", error)) return false;
-    if (!waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Result; },
-                 10000, &current, error)) return false;
+    const QPoint fallbackPolicyPoint = policy->center;
+    if (!repeatActionUntil(
+                &current, "选择“无为而治”并确认方略",
+                [this, fallbackPolicyPoint](const Snapshot &page, QString *actionError) {
+                    QPoint policyPoint = fallbackPolicyPoint;
+                    if (const flow::OcrToken *policyToken = findText(page, "无为而治")) {
+                        policyPoint = policyToken->center;
+                    }
+                    if (!clickPoint(policyPoint, "无为而治", actionError)) return false;
+                    pauseMs(180);
+                    Snapshot selectedPolicy = scan();
+                    if (!selectedPolicy.ok) {
+                        if (actionError) *actionError = selectedPolicy.error;
+                        return false;
+                    }
+                    if (classify(selectedPolicy) == PageKind::Result) return true;
+                    return clickText(selectedPolicy, "确认方略", actionError);
+                },
+                [this](const Snapshot &page) { return classify(page) == PageKind::Result; },
+                16000, 900, error)) return false;
     if (snapshot) *snapshot = std::move(current);
     return true;
 }
@@ -749,21 +870,12 @@ bool Controller::restartFromGame(Snapshot *snapshot, QString *error) {
 
 bool Controller::playAgain(Snapshot *snapshot, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
-    for (int attempt = 0; attempt < 3 && !stopRequested_; ++attempt) {
-        if (classify(current) == PageKind::Game) {
-            if (snapshot) *snapshot = std::move(current);
-            return true;
-        }
-        if (!clickText(current, "再战一局", error)) return false;
-        if (waitFor([this](const Snapshot &page) { return classify(page) == PageKind::Game; },
-                    3000, &current, nullptr)) {
-            if (snapshot) *snapshot = std::move(current);
-            return true;
-        }
-        current = scan();
-    }
-    if (error) *error = "连续三次点击“再战一局”后未回到组建朝堂";
-    return false;
+    if (!clickTextUntil(
+                &current, "再战一局",
+                [this](const Snapshot &page) { return contains(page, "组建朝堂"); },
+                10000, 900, error)) return false;
+    if (snapshot) *snapshot = std::move(current);
+    return true;
 }
 
 Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *error) {

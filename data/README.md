@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `普通模式千秋万代50%组合_不含国策.csv` | 323 套便于人工阅读的 50% 阵容 | `6b1715bf43c5388afd31cbec47df6f67f49be21f95437617defbca14a49c16bf` |
 | `ordinary_mode_targets.csv.gz` | 366,361 套完整可行阵容的确定性 gzip | `53c963bd0005df1a290ce2da58b0c8060960eb47463965e7b6228afb6ba2a5e8` |
-| `strategy_policy.json` | Schema 2 三级紧凑运行策略 | `bef4d7be01ad346a36d471745fb88d86d217ff0e1b61ed69a5d3a93754ade3cf` |
+| `strategy_policy.json` | Schema 2 三级紧凑运行策略 | `6300da4d42509d4289ed322a33208ac2e6fa91ffbdf0e5de831c782a5b080021` |
 
 完整数据解压后各概率档为：
 
@@ -27,7 +27,8 @@
 - OCR 人物候选字典：1,354 人、80 个阵营/笔画桶。
 - 人物用 `[名称, 阵营索引, 笔画档]` 编码。
 - 目标用 `[六个人物索引, minimumLevel, probabilityPercent]` 编码。
-- 运行时按当前 Level 过滤目标，并按最终成功概率加权的兼容目标数量选人或重转。
+- 运行时按当前 Level 过滤目标，并按等权兼容目标数量选人或重转。
+- 两个重转阈值按 Level 分别设置，默认值及蒙特卡洛测试证据内嵌在 `strategy.rerollParameters.defaultsByLevel`。
 
 策略由 `python tools/strategy.py generate` 直接解析 `appservice.app.js` 生成，不读取 `data/heroes.json`。来源哈希为：
 

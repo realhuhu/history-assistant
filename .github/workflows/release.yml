@@ -79,7 +79,10 @@ jobs:
 
       - name: Validate compiled runtime data
         shell: pwsh
-        run: 0..2 | ForEach-Object { ./build/bin/Release/auto_history.exe --validate-data --level $_ }
+        run: |
+          0..2 | ForEach-Object { ./build/bin/Release/auto_history.exe --validate-data --level $_ }
+          ./build/bin/Release/auto_history.exe --validate-data --level 2 `
+            --first-reroll-min-gain 7 --last-reroll-min-gain 9
 
       - name: Verify release dependency layout
         shell: pwsh

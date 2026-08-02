@@ -27,11 +27,19 @@ struct Decision {
     int remainingTargets = 0;
 };
 
+struct RerollParameters {
+    double firstMinGain = 1.0;
+    double lastMinGain = 1.0;
+};
+
 class Strategy {
 public:
     bool load(const QString &path, int level = 0, QString *error = nullptr);
 
     bool isLoaded() const;
+    bool setRerollParameters(double firstMinGain, double lastMinGain,
+                             QString *error = nullptr);
+    RerollParameters rerollParameters() const;
     Decision decide(const QStringList &lineup, int tokensRemaining,
                     const QString &faction, int stroke) const;
     bool isTargetLineup(const QStringList &lineup) const;
@@ -54,7 +62,6 @@ private:
 
     struct Target {
         std::array<int, 6> heroes{};
-        int probabilityPercent = 0;
     };
 
     bool lineupIds(const QStringList &lineup, std::array<int, 6> *ids) const;
@@ -70,6 +77,7 @@ private:
     QVector<Target> targets_;
     std::vector<std::array<int, 6>> targetKeys_;
     QJsonObject metadata_;
+    RerollParameters rerollParameters_;
 };
 
 QString decisionTypeName(DecisionType type);

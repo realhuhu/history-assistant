@@ -19,6 +19,8 @@ class QThread;
 class HistoryWindow final : public QWidget {
 public:
     explicit HistoryWindow(int level = 0, bool continueAfterSuccess = false,
+                           double firstRerollMinGain = -1,
+                           double lastRerollMinGain = -1,
                            QWidget *parent = nullptr);
     ~HistoryWindow() override;
 
@@ -43,6 +45,8 @@ private:
     std::shared_ptr<history::Controller> controller_;
     std::atomic_bool stopPending_{false};
     bool closePending_ = false;
+    double firstRerollMinGain_ = -1;
+    double lastRerollMinGain_ = -1;
 };
 
 #endif // HISTORY_UI_HISTORY_WINDOW_H

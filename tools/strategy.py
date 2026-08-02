@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import gzip
 import hashlib
 import io
 import json
+import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -27,6 +30,51 @@ FACTION_ALIASES = {
     "春秋·齐": "先秦·秦楚齐",
     "清": "清·南明·四夷",
 }
+
+# Reproducible Monte Carlo defaults. The objective is target-lineup completion,
+# not the later 50/10/3 percent result roll. Test samples are independent from
+# the validation samples used to select each pair.
+REROLL_DEFAULTS = {
+    "0": {
+        "firstMinGain": 100.0,
+        "lastMinGain": 100.0,
+        "monteCarlo": {
+            "seed": 20_260_802,
+            "validationTrials": 2_000_000,
+            "test": {"trials": 5_000_000, "completed": 57, "completionRate": 0.0000114,
+                     "wilson95": [0.000008799847861523128, 0.00001476842579530515]},
+            "baseline": {"firstMinGain": 1.0, "lastMinGain": 1.0,
+                         "completed": 29, "completionRate": 0.0000058},
+        },
+    },
+    "1": {
+        "firstMinGain": 20.0,
+        "lastMinGain": 100.0,
+        "monteCarlo": {
+            "seed": 20_260_802,
+            "validationTrials": 500_000,
+            "test": {"trials": 1_000_000, "completed": 160, "completionRate": 0.00016,
+                     "wilson95": [0.00013705608677484028, 0.00018678412802700426]},
+            "baseline": {"firstMinGain": 1.0, "lastMinGain": 1.0,
+                         "completed": 101, "completionRate": 0.000101},
+        },
+    },
+    "2": {
+        "firstMinGain": 8.0,
+        "lastMinGain": 8.0,
+        "monteCarlo": {
+            "seed": 20_260_803,
+            "validationTrials": 2_000_000,
+            "test": {"trials": 3_000_000, "completed": 5_103, "completionRate": 0.001701,
+                     "wilson95": [0.0016550032431802417, 0.0017482728852449556]},
+            "baseline": {"firstMinGain": 1.0, "lastMinGain": 1.0,
+                         "completed": 2_415, "completionRate": 0.000805},
+        },
+    },
+}
+
+MASK64 = (1 << 64) - 1
+_MC_WORKER: "MonteCarloStrategy | None" = None
 
 
 def sha256(data: bytes) -> str:
@@ -114,6 +162,318 @@ def validate_counts(targets: list[dict]) -> dict[str, int]:
     return exact
 
 
+class MonteCarloStrategy:
+    """Fast ordinary-mode policy simulator using the checked-in target index."""
+
+    def __init__(self, root: dict, level: int):
+        if level not in (0, 1, 2):
+            raise ValueError("level 必须是 0、1 或 2")
+        self.level = level
+        self.heroes = root["heroes"]
+        self.targets = [tuple(target[:6]) for target in root["targets"] if target[6] <= level]
+        self.hero_buckets = [hero[1] * 4 + hero[2] - 1 for hero in self.heroes]
+        self.hero_names = [hero[0] for hero in self.heroes]
+        self.initial_compatible = tuple(range(len(self.targets)))
+        self.compatible_cache: dict[tuple[int, ...], tuple[int, ...]] = {
+            (-1, -1, -1, -1, -1, -1): self.initial_compatible
+        }
+        self.analysis_cache: dict[tuple[int, ...], tuple[tuple[int, int, int, int], ...]] = {}
+
+    @staticmethod
+    def _random(state: int, limit: int) -> tuple[int, int]:
+        state = (state + 0x9E3779B97F4A7C15) & MASK64
+        value = state
+        value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
+        value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & MASK64
+        value ^= value >> 31
+        return state, value % limit
+
+    def _compatible_after_pick(
+        self,
+        lineup: tuple[int, ...],
+        compatible: tuple[int, ...],
+        position: int,
+        hero_id: int,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        child = list(lineup)
+        child[position] = hero_id
+        child_key = tuple(child)
+        child_compatible = self.compatible_cache.get(child_key)
+        if child_compatible is None:
+            child_compatible = tuple(
+                target_id
+                for target_id in compatible
+                if self.targets[target_id][position] == hero_id
+            )
+            self.compatible_cache[child_key] = child_compatible
+        return child_key, child_compatible
+
+    def _analyze(
+        self, lineup: tuple[int, ...], compatible: tuple[int, ...]
+    ) -> tuple[tuple[int, int, int, int], ...]:
+        cached = self.analysis_cache.get(lineup)
+        if cached is not None:
+            return cached
+        action_mass: dict[tuple[int, int, int], list[int]] = {}
+        open_positions = [position for position, hero_id in enumerate(lineup) if hero_id < 0]
+        for target_id in compatible:
+            target = self.targets[target_id]
+            for position in open_positions:
+                hero_id = target[position]
+                key = (self.hero_buckets[hero_id], position, hero_id)
+                mass = action_mass.get(key)
+                if mass is None:
+                    action_mass[key] = [1, 1]
+                else:
+                    mass[0] += 1
+                    mass[1] += 1
+
+        best = [[0, 0, -1, -1] for _ in range(80)]
+        for (bucket, position, hero_id), (mass, count) in action_mass.items():
+            current = best[bucket]
+            better = (
+                mass > current[0]
+                or (mass == current[0] and count > current[1])
+                or (
+                    mass == current[0]
+                    and count == current[1]
+                    and (current[2] < 0 or self.hero_names[hero_id] < self.hero_names[current[2]])
+                )
+                or (
+                    mass == current[0]
+                    and count == current[1]
+                    and hero_id == current[2]
+                    and position < current[3]
+                )
+            )
+            if better:
+                best[bucket] = [mass, count, hero_id, position]
+        result = tuple(tuple(entry) for entry in best)
+        self.analysis_cache[lineup] = result
+        return result
+
+    @staticmethod
+    def _decision(
+        best: tuple[tuple[int, int, int, int], ...],
+        bucket: int,
+        tokens: int,
+        first_min_gain: float,
+        last_min_gain: float,
+    ) -> tuple[str, int, int]:
+        faction, stroke = divmod(bucket, 4)
+        pick = best[bucket]
+        faction_mass = sum(best[candidate * 4 + stroke][0] for candidate in range(20) if candidate != faction)
+        stroke_mass = sum(best[faction * 4 + candidate][0] for candidate in range(4) if candidate != stroke)
+        faction_scaled = faction_mass * 3
+        stroke_scaled = stroke_mass * 19
+        pick_scaled = pick[0] * 57
+        threshold = first_min_gain if tokens == 2 else last_min_gain
+        if tokens > 0 and faction_scaled > pick_scaled * threshold and faction_scaled >= stroke_scaled:
+            return "faction", -1, -1
+        if tokens > 0 and stroke_scaled > pick_scaled * threshold and stroke_scaled > faction_scaled:
+            return "stroke", -1, -1
+        if pick[2] >= 0:
+            return "pick", pick[2], pick[3]
+        return "restart", -1, -1
+
+    def simulate_one(self, seed: int, first_min_gain: float, last_min_gain: float) -> tuple[bool, int]:
+        state = seed & MASK64
+        lineup = (-1, -1, -1, -1, -1, -1)
+        compatible = self.initial_compatible
+        tokens = 2
+        rerolls_used = 0
+        state, bucket = self._random(state, 80)
+
+        for _ in range(8):  # Six picks plus at most two rerolls.
+            best = self._analyze(lineup, compatible)
+            action, hero_id, position = self._decision(
+                best, bucket, tokens, first_min_gain, last_min_gain
+            )
+            if action == "faction":
+                faction, stroke = divmod(bucket, 4)
+                state, candidate = self._random(state, 19)
+                if candidate >= faction:
+                    candidate += 1
+                bucket = candidate * 4 + stroke
+                tokens -= 1
+                rerolls_used += 1
+                continue
+            if action == "stroke":
+                faction, stroke = divmod(bucket, 4)
+                state, candidate = self._random(state, 3)
+                if candidate >= stroke:
+                    candidate += 1
+                bucket = faction * 4 + candidate
+                tokens -= 1
+                rerolls_used += 1
+                continue
+            if action != "pick":
+                return False, rerolls_used
+            lineup, compatible = self._compatible_after_pick(
+                lineup, compatible, position, hero_id
+            )
+            if all(hero >= 0 for hero in lineup):
+                return bool(compatible), rerolls_used
+            previous_bucket = bucket
+            state, candidate = self._random(state, 79)
+            if candidate >= previous_bucket:
+                candidate += 1
+            bucket = candidate
+        return False, rerolls_used
+
+    def simulate(
+        self,
+        first_min_gain: float,
+        last_min_gain: float,
+        trials: int,
+        seed: int,
+    ) -> dict:
+        successes = 0
+        rerolls = 0
+        for trial in range(trials):
+            completed, used = self.simulate_one(
+                seed + trial * 0xD1342543DE82EF95,
+                first_min_gain,
+                last_min_gain,
+            )
+            successes += int(completed)
+            rerolls += used
+        rate = successes / trials
+        z = 1.959963984540054
+        denominator = 1 + z * z / trials
+        center = (rate + z * z / (2 * trials)) / denominator
+        margin = z * math.sqrt((rate * (1 - rate) + z * z / (4 * trials)) / trials) / denominator
+        return {
+            "firstMinGain": first_min_gain,
+            "lastMinGain": last_min_gain,
+            "trials": trials,
+            "completed": successes,
+            "completionRate": rate,
+            "wilson95": [max(0.0, center - margin), min(1.0, center + margin)],
+            "meanRerolls": rerolls / trials,
+        }
+
+
+def initialize_monte_carlo_worker(strategy_path: str, level: int) -> None:
+    """Load one immutable simulator per worker instead of once per grid point."""
+    global _MC_WORKER
+    root = json.loads(Path(strategy_path).read_text(encoding="utf-8"))
+    _MC_WORKER = MonteCarloStrategy(root, level)
+
+
+def run_monte_carlo_worker(task: tuple[float, float, int, int]) -> dict:
+    if _MC_WORKER is None:
+        raise RuntimeError("蒙特卡洛工作进程未初始化")
+    return _MC_WORKER.simulate(*task)
+
+
+def parse_float_grid(raw: str) -> list[float]:
+    values = sorted({float(value.strip()) for value in raw.split(",") if value.strip()})
+    if not values or any(not math.isfinite(value) or value < 0 or value > 100 for value in values):
+        raise ValueError("参数网格必须是 0 到 100 之间的有限小数，以逗号分隔")
+    return values
+
+
+def monte_carlo(args: argparse.Namespace) -> dict:
+    strategy_path = args.strategy.resolve()
+    root = json.loads(strategy_path.read_text(encoding="utf-8")) if args.jobs == 1 else None
+    levels = [args.level] if args.level is not None else [0, 1, 2]
+    first_values = parse_float_grid(args.first_values)
+    last_values = parse_float_grid(args.last_values)
+    output = {}
+    for level in levels:
+        simulator = MonteCarloStrategy(root, level) if root is not None else None
+        executor = None
+        if args.jobs > 1:
+            executor = concurrent.futures.ProcessPoolExecutor(
+                max_workers=args.jobs,
+                initializer=initialize_monte_carlo_worker,
+                initargs=(str(strategy_path), level),
+            )
+
+        def evaluate(tasks: list[tuple[float, float, int, int]]) -> list[dict]:
+            if executor is not None:
+                return list(executor.map(run_monte_carlo_worker, tasks, chunksize=1))
+            assert simulator is not None
+            return [simulator.simulate(*task) for task in tasks]
+
+        training_tasks = [
+            (first_min_gain, last_min_gain, args.training_trials, args.seed)
+            for first_min_gain in first_values
+            for last_min_gain in last_values
+        ]
+        training = evaluate(training_tasks)
+        training.sort(
+            key=lambda result: (
+                result["completionRate"],
+                -result["meanRerolls"],
+                result["lastMinGain"],
+                result["firstMinGain"],
+            ),
+            reverse=True,
+        )
+        finalists = training[: min(args.finalists, len(training))]
+        validation = evaluate([
+            (
+                result["firstMinGain"],
+                result["lastMinGain"],
+                args.validation_trials,
+                args.seed + 0x4000000000000000,
+            )
+            for result in finalists
+        ])
+        validation.sort(
+            key=lambda result: (
+                result["completionRate"],
+                -result["meanRerolls"],
+                result["lastMinGain"],
+                result["firstMinGain"],
+            ),
+            reverse=True,
+        )
+        selected = validation[0]
+        test, baseline = evaluate([
+            (
+                selected["firstMinGain"],
+                selected["lastMinGain"],
+                args.test_trials,
+                args.seed + 0x8000000000000000,
+            ),
+            (1.0, 1.0, args.test_trials, args.seed + 0x8000000000000000),
+        ])
+        if executor is not None:
+            executor.shutdown(wait=True)
+        output[str(level)] = {
+            "selected": selected,
+            "test": test,
+            "baseline": baseline,
+            "absoluteLift": test["completionRate"] - baseline["completionRate"],
+            "trainingTop": training[: min(args.report_top, len(training))],
+            "validationFinalists": validation,
+            "workers": args.jobs,
+            "cacheStates": len(simulator.analysis_cache) if simulator is not None else None,
+        }
+    return {
+        "ok": True,
+        "command": "monte-carlo",
+        "objective": "probability of completing a lineup in the selected level target set",
+        "seed": args.seed,
+        "trainingTrials": args.training_trials,
+        "validationTrials": args.validation_trials,
+        "testTrials": args.test_trials,
+        "jobs": args.jobs,
+        "levels": output,
+        "assumptions": {
+            "initialBuckets": 80,
+            "subsequentBuckets": "uniform among 79 buckets excluding the previous bucket",
+            "factionReroll": "uniform among 19 alternative factions",
+            "strokeReroll": "uniform among 3 alternative stroke groups",
+            "rerolls": 2,
+            "excluded": ["OCR/input failures", "share failures", "final 50/10/3 percent result roll"],
+        },
+    }
+
+
 def generate(args: argparse.Namespace) -> dict:
     source_path = args.source.resolve()
     targets_path = args.targets.resolve()
@@ -153,7 +513,7 @@ def generate(args: argparse.Namespace) -> dict:
     }
     output = {
         "schemaVersion": 2,
-        "projectVersion": "0.2.1",
+        "projectVersion": "0.3.0",
         "sources": {
             "appservice": source_path.name,
             "appserviceSha256": sha256(source_bytes),
@@ -181,9 +541,16 @@ def generate(args: argparse.Namespace) -> dict:
         "heroes": compact_heroes,
         "targets": encoded_targets,
         "strategy": {
-            "algorithm": "weighted-compatible-targets-v1",
-            "objective": "prefer picks preserving the greatest total eventual success probability",
-            "rerollFallback": "compare weighted viable target mass for faction-only and stroke-only rerolls",
+            "algorithm": "compatible-target-count-v3",
+            "objective": "maximize the probability of completing any target lineup accepted by the selected level",
+            "rerollFallback": "compare viable target counts for faction-only and stroke-only rerolls",
+            "rerollParameters": {
+                "firstMinGain": "minimum reroll/pick viable-target ratio with two rerolls remaining",
+                "lastMinGain": "minimum reroll/pick viable-target ratio with one reroll remaining",
+                "defaultsByLevel": REROLL_DEFAULTS,
+                "optimizationObjective": "probability of completing any target lineup accepted by the selected level",
+                "optimizationMethod": "reproducible Monte Carlo grid search with separate validation and test samples",
+            },
         },
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -259,8 +626,42 @@ def validate(args: argparse.Namespace) -> dict:
     for level, count in enumerate(cumulative):
         if levels.get(str(level), {}).get("targetLineups") != count:
             raise ValueError(f"level {level} 元数据目标数量异常")
-    if root.get("strategy", {}).get("algorithm") != "weighted-compatible-targets-v1":
+    strategy = root.get("strategy", {})
+    if strategy.get("algorithm") != "compatible-target-count-v3":
         raise ValueError("策略算法标识异常")
+    defaults = strategy.get("rerollParameters", {}).get("defaultsByLevel", {})
+    for level in range(3):
+        tuning = defaults.get(str(level), {})
+        for name in ("firstMinGain", "lastMinGain"):
+            value = tuning.get(name)
+            if not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 100:
+                raise ValueError(f"level {level} 默认参数 {name} 无效")
+        monte_carlo = tuning.get("monteCarlo", {})
+        test = monte_carlo.get("test", {})
+        baseline = monte_carlo.get("baseline", {})
+        trials = test.get("trials")
+        completed = test.get("completed")
+        rate = test.get("completionRate")
+        interval = test.get("wilson95")
+        if (
+            not isinstance(monte_carlo.get("seed"), int)
+            or not isinstance(monte_carlo.get("validationTrials"), int)
+            or monte_carlo["validationTrials"] <= 0
+            or not isinstance(trials, int)
+            or trials <= 0
+            or not isinstance(completed, int)
+            or not 0 <= completed <= trials
+            or not isinstance(rate, (int, float))
+            or not math.isclose(rate, completed / trials, rel_tol=0, abs_tol=1e-15)
+            or not isinstance(interval, list)
+            or len(interval) != 2
+            or not 0 <= interval[0] <= rate <= interval[1] <= 1
+            or baseline.get("firstMinGain") != 1.0
+            or baseline.get("lastMinGain") != 1.0
+            or not isinstance(baseline.get("completed"), int)
+            or not isinstance(baseline.get("completionRate"), (int, float))
+        ):
+            raise ValueError(f"level {level} 蒙特卡洛元数据无效")
     return {
         "ok": True,
         "command": "validate",
@@ -285,12 +686,41 @@ def parser() -> argparse.ArgumentParser:
     validate_parser.add_argument("--strategy", type=Path, default=Path("data/strategy_policy.json"))
     validate_parser.add_argument("--targets", type=Path, default=Path("data/ordinary_mode_targets.csv.gz"))
     validate_parser.set_defaults(handler=validate)
+    monte_carlo_parser = subparsers.add_parser(
+        "monte-carlo", help="optimize reroll thresholds with reproducible train/validation/test simulation"
+    )
+    monte_carlo_parser.add_argument("--strategy", type=Path, default=Path("data/strategy_policy.json"))
+    monte_carlo_parser.add_argument("--level", type=int, choices=(0, 1, 2))
+    monte_carlo_parser.add_argument(
+        "--first-values", default="1,4,8,12,20,50,100",
+        help="comma-separated firstMinGain search grid",
+    )
+    monte_carlo_parser.add_argument(
+        "--last-values", default="1,4,8,12,20,50,100",
+        help="comma-separated lastMinGain search grid",
+    )
+    monte_carlo_parser.add_argument("--training-trials", type=int, default=5_000)
+    monte_carlo_parser.add_argument("--validation-trials", type=int, default=20_000)
+    monte_carlo_parser.add_argument("--test-trials", type=int, default=50_000)
+    monte_carlo_parser.add_argument("--finalists", type=int, default=5)
+    monte_carlo_parser.add_argument("--report-top", type=int, default=10)
+    monte_carlo_parser.add_argument("--seed", type=int, default=20_260_802)
+    monte_carlo_parser.add_argument(
+        "--jobs",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="worker processes used for independent parameter candidates (default: up to 4)",
+    )
+    monte_carlo_parser.set_defaults(handler=monte_carlo)
     return result
 
 
 def main() -> int:
     try:
         args = parser().parse_args()
+        for name in ("training_trials", "validation_trials", "test_trials", "finalists", "report_top", "jobs"):
+            if hasattr(args, name) and getattr(args, name) <= 0:
+                raise ValueError("蒙特卡洛样本数和候选数必须为正整数")
         print(json.dumps(args.handler(args), ensure_ascii=False, separators=(",", ":")))
         return 0
     except Exception as error:  # Keep CI and CMake failures concise and machine-readable.

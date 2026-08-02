@@ -11,6 +11,10 @@
 
 也可以运行 `auto_history.exe --level 2 --loop` 持续执行；执行 `auto_history.exe --help` 查看参数。每个完整结算页面都会保存到 `output/`。
 
+关键操作会重复点击并通过后台截图/OCR确认页面状态，只有达到各操作的总超时后才会安全停止。重转会额外确认免费次数仍未消耗，避免重试误用下一次机会。
+
+各 Level 会自动使用蒙特卡洛优化后的重转阈值。高级用户可通过 `--first-reroll-min-gain` 和 `--last-reroll-min-gain` 覆盖默认值；这两个选项仅供命令行使用，不在 GUI 中显示。
+
 ## 包含内容
 
 - `history_ui.exe`：Level、无限循环、开始、结束和日志界面。

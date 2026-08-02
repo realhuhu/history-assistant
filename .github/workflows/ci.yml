@@ -24,6 +24,13 @@ jobs:
       - name: Validate all three strategy levels
         run: python tools/strategy.py validate
 
+      - name: Smoke-test deterministic parallel simulation
+        run: >-
+          python tools/strategy.py monte-carlo --level 2 --jobs 2
+          --first-values 1,8 --last-values 1,8
+          --training-trials 20 --validation-trials 20 --test-trials 20
+          --finalists 2 --report-top 2
+
   build-windows:
     name: Build Windows x64
     needs: validate-data
@@ -66,7 +73,10 @@ jobs:
 
       - name: Validate compiled runtime data
         shell: pwsh
-        run: 0..2 | ForEach-Object { ./build/bin/Release/auto_history.exe --validate-data --level $_ }
+        run: |
+          0..2 | ForEach-Object { ./build/bin/Release/auto_history.exe --validate-data --level $_ }
+          ./build/bin/Release/auto_history.exe --validate-data --level 2 `
+            --first-reroll-min-gain 7 --last-reroll-min-gain 9
 
       - name: Verify RapidOCR is statically linked
         shell: pwsh

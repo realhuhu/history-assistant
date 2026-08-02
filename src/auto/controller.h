@@ -74,14 +74,28 @@ private:
 
     bool clickPoint(QPoint point, const QString &label, QString *error);
     bool clickText(const Snapshot &snapshot, const QString &text,
-                   QString *error, int minY = -1, int maxY = -1);
+                   QString *error, int minY = -1, int maxY = -1,
+                   bool exact = false);
+    bool repeatActionUntil(
+            Snapshot *snapshot, const QString &label,
+            const std::function<bool(const Snapshot &, QString *)> &action,
+            const std::function<bool(const Snapshot &)> &predicate,
+            int timeoutMs, int retryIntervalMs, QString *error);
+    bool clickPointUntil(
+            Snapshot *snapshot, QPoint point, const QString &label,
+            const std::function<bool(const Snapshot &)> &predicate,
+            int timeoutMs, int retryIntervalMs, QString *error);
+    bool clickTextUntil(
+            Snapshot *snapshot, const QString &text,
+            const std::function<bool(const Snapshot &)> &predicate,
+            int timeoutMs, int retryIntervalMs, QString *error,
+            int minY = -1, int maxY = -1, bool exact = false);
     QPoint scaledPoint(int x, int y) const;
     QPoint positionPoint(int position, const Snapshot &snapshot) const;
 
     bool ensureHome(Snapshot *snapshot, QString *error);
     bool enterNormalMode(Snapshot *snapshot, QString *error);
     bool startFirstDraw(Snapshot *snapshot, QString *error);
-    bool waitForReadyWheel(Snapshot *snapshot, QString *error);
     bool parseBucket(const Snapshot &snapshot, QString *faction, int *stroke) const;
     bool scrollCandidatesToTop(Snapshot *snapshot, QString *error);
     HeroPickOutcome findAndPickHero(const Decision &decision, Snapshot *snapshot, QString *error);

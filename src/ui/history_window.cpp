@@ -19,8 +19,12 @@
 
 #include <utility>
 
-HistoryWindow::HistoryWindow(int level, bool continueAfterSuccess, QWidget *parent)
-    : QWidget(parent) {
+HistoryWindow::HistoryWindow(int level, bool continueAfterSuccess,
+                             double firstRerollMinGain, double lastRerollMinGain,
+                             QWidget *parent)
+    : QWidget(parent),
+      firstRerollMinGain_(firstRerollMinGain),
+      lastRerollMinGain_(lastRerollMinGain) {
     resize(640, 440);
 
     levelBox_ = new QComboBox(this);
@@ -77,12 +81,25 @@ void HistoryWindow::startAutomation() {
                       .arg(selectedLevel).arg(continueAfterSuccess ? "，无限循环" : ""));
 
     const auto result = std::make_shared<history::AutomationResult>();
-    workerThread_ = QThread::create([this, result, selectedLevel, continueAfterSuccess] {
+    const double firstRerollMinGain = firstRerollMinGain_;
+    const double lastRerollMinGain = lastRerollMinGain_;
+    workerThread_ = QThread::create([
+            this, result, selectedLevel, continueAfterSuccess,
+            firstRerollMinGain, lastRerollMinGain] {
         const QString appDirectory = QApplication::applicationDirPath();
         history::Strategy strategy;
         QString error;
         const QString strategyPath = QDir(appDirectory).filePath("strategy_policy.json");
         if (!strategy.load(strategyPath, selectedLevel, &error)) {
+            postLog("启动失败：" + error);
+            result->error = error;
+            return;
+        }
+        history::RerollParameters parameters = strategy.rerollParameters();
+        if (firstRerollMinGain >= 0) parameters.firstMinGain = firstRerollMinGain;
+        if (lastRerollMinGain >= 0) parameters.lastMinGain = lastRerollMinGain;
+        if (!strategy.setRerollParameters(
+                    parameters.firstMinGain, parameters.lastMinGain, &error)) {
             postLog("启动失败：" + error);
             result->error = error;
             return;
