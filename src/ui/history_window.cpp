@@ -3,7 +3,9 @@
 #include "auto/strategy.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDir>
 #include <QHBoxLayout>
@@ -18,11 +20,16 @@
 #include <utility>
 
 HistoryWindow::HistoryWindow(int level, bool continueAfterSuccess, QWidget *parent)
-    : QWidget(parent), level_(level), continueAfterSuccess_(continueAfterSuccess) {
-    setWindowTitle(QString("历史大乱斗助手 - Level %1%2")
-                           .arg(level_).arg(continueAfterSuccess_ ? " - 循环" : ""));
+    : QWidget(parent) {
     resize(640, 440);
 
+    levelBox_ = new QComboBox(this);
+    levelBox_->addItem("Level 0｜仅50%", 0);
+    levelBox_->addItem("Level 1｜50%或10%", 1);
+    levelBox_->addItem("Level 2｜全部可能", 2);
+    levelBox_->setCurrentIndex(levelBox_->findData(level));
+    loopCheck_ = new QCheckBox("千秋万代后继续循环", this);
+    loopCheck_->setChecked(continueAfterSuccess);
     startButton_ = new QPushButton("开始", this);
     stopButton_ = new QPushButton("结束", this);
     stopButton_->setEnabled(false);
@@ -33,6 +40,8 @@ HistoryWindow::HistoryWindow(int level, bool continueAfterSuccess, QWidget *pare
     logView_->document()->setMaximumBlockCount(3000);
 
     auto *buttonLayout = new QHBoxLayout;
+    buttonLayout->addWidget(levelBox_, 1);
+    buttonLayout->addWidget(loopCheck_);
     buttonLayout->addWidget(startButton_);
     buttonLayout->addWidget(stopButton_);
 
@@ -43,6 +52,10 @@ HistoryWindow::HistoryWindow(int level, bool continueAfterSuccess, QWidget *pare
 
     connect(startButton_, &QPushButton::clicked, this, [this] { startAutomation(); });
     connect(stopButton_, &QPushButton::clicked, this, [this] { stopAutomation(); });
+    connect(levelBox_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this] { updateWindowTitle(); });
+    connect(loopCheck_, &QCheckBox::toggled, this, [this] { updateWindowTitle(); });
+    updateWindowTitle();
 }
 
 HistoryWindow::~HistoryWindow() {
@@ -54,18 +67,22 @@ void HistoryWindow::startAutomation() {
     if (workerThread_) return;
 
     stopPending_ = false;
+    const int selectedLevel = levelBox_->currentData().toInt();
+    const bool continueAfterSuccess = loopCheck_->isChecked();
+    levelBox_->setEnabled(false);
+    loopCheck_->setEnabled(false);
     startButton_->setEnabled(false);
     stopButton_->setEnabled(true);
     appendLog(QString("开始运行：Level %1%2。")
-                      .arg(level_).arg(continueAfterSuccess_ ? "，无限循环" : ""));
+                      .arg(selectedLevel).arg(continueAfterSuccess ? "，无限循环" : ""));
 
     const auto result = std::make_shared<history::AutomationResult>();
-    workerThread_ = QThread::create([this, result] {
+    workerThread_ = QThread::create([this, result, selectedLevel, continueAfterSuccess] {
         const QString appDirectory = QApplication::applicationDirPath();
         history::Strategy strategy;
         QString error;
         const QString strategyPath = QDir(appDirectory).filePath("strategy_policy.json");
-        if (!strategy.load(strategyPath, level_, &error)) {
+        if (!strategy.load(strategyPath, selectedLevel, &error)) {
             postLog("启动失败：" + error);
             result->error = error;
             return;
@@ -76,7 +93,7 @@ void HistoryWindow::startAutomation() {
         options.artifactsDirectory = QDir(appDirectory).filePath("logs");
         options.outputDirectory = QDir(appDirectory).filePath("output");
         options.manualWindowFallback = false;
-        options.continueAfterSuccess = continueAfterSuccess_;
+        options.continueAfterSuccess = continueAfterSuccess;
         options.logSink = [this](const QString &text) { postLog(text); };
 
         auto controller = std::make_shared<history::Controller>(strategy, std::move(options));
@@ -125,6 +142,8 @@ void HistoryWindow::stopAutomation() {
 void HistoryWindow::automationFinished(const history::AutomationResult &result) {
     startButton_->setEnabled(true);
     stopButton_->setEnabled(false);
+    levelBox_->setEnabled(true);
+    loopCheck_->setEnabled(true);
     stopPending_ = false;
 
     if (result.error == "收到停止请求") {
@@ -152,6 +171,12 @@ void HistoryWindow::appendLog(const QString &text) {
 
 void HistoryWindow::postLog(const QString &text) {
     QMetaObject::invokeMethod(this, [this, text] { appendLog(text); }, Qt::QueuedConnection);
+}
+
+void HistoryWindow::updateWindowTitle() {
+    setWindowTitle(QString("历史大乱斗助手 - Level %1%2")
+                           .arg(levelBox_->currentData().toInt())
+                           .arg(loopCheck_->isChecked() ? " - 循环" : ""));
 }
 
 void HistoryWindow::closeEvent(QCloseEvent *event) {

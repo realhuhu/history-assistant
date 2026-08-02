@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `普通模式千秋万代50%组合_不含国策.csv` | 323 套便于人工阅读的 50% 阵容 | `6b1715bf43c5388afd31cbec47df6f67f49be21f95437617defbca14a49c16bf` |
 | `ordinary_mode_targets.csv.gz` | 366,361 套完整可行阵容的确定性 gzip | `53c963bd0005df1a290ce2da58b0c8060960eb47463965e7b6228afb6ba2a5e8` |
-| `strategy_policy.json` | Schema 2 三级紧凑运行策略 | `2b638ef2adb95b760a6c0719691c64e8df319b70d9f7423589ab2521029c5f0a` |
+| `strategy_policy.json` | Schema 2 三级紧凑运行策略 | `bef4d7be01ad346a36d471745fb88d86d217ff0e1b61ed69a5d3a93754ade3cf` |
 
 完整数据解压后各概率档为：
 

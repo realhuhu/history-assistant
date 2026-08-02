@@ -10,6 +10,8 @@
 #include <memory>
 
 class QCloseEvent;
+class QCheckBox;
+class QComboBox;
 class QPlainTextEdit;
 class QPushButton;
 class QThread;
@@ -29,7 +31,10 @@ private:
     void automationFinished(const history::AutomationResult &result);
     void appendLog(const QString &text);
     void postLog(const QString &text);
+    void updateWindowTitle();
 
+    QComboBox *levelBox_ = nullptr;
+    QCheckBox *loopCheck_ = nullptr;
     QPushButton *startButton_ = nullptr;
     QPushButton *stopButton_ = nullptr;
     QPlainTextEdit *logView_ = nullptr;
@@ -38,8 +43,6 @@ private:
     std::shared_ptr<history::Controller> controller_;
     std::atomic_bool stopPending_{false};
     bool closePending_ = false;
-    int level_ = 0;
-    bool continueAfterSuccess_ = false;
 };
 
 #endif // HISTORY_UI_HISTORY_WINDOW_H

@@ -153,7 +153,7 @@ def generate(args: argparse.Namespace) -> dict:
     }
     output = {
         "schemaVersion": 2,
-        "projectVersion": "0.2.0",
+        "projectVersion": "0.2.1",
         "sources": {
             "appservice": source_path.name,
             "appserviceSha256": sha256(source_bytes),
