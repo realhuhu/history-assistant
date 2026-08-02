@@ -27,7 +27,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -45,7 +45,7 @@ jobs:
           "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
 
@@ -61,13 +61,8 @@ jobs:
           arch: win64_msvc2019_64
           cache: true
 
-      - name: Enable MSVC x64 environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
       - name: Cache OpenCV and ONNX Runtime
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.DEPS_DIR }}
           key: windows-x64-opencv-4.10.0-onnxruntime-1.20.1-v1
@@ -91,13 +86,33 @@ jobs:
         shell: pwsh
         run: ./build/bin/Release/auto_history.exe --validate-data
 
+      - name: Verify release dependency layout
+        shell: pwsh
+        run: |
+          if (Test-Path ./build/bin/Release/rapid_ocr.dll) {
+            throw 'rapid_ocr.dll must not exist in the release runtime'
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $visualStudio = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$visualStudio\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object FullName -Match 'Hostx64\\x64\\dumpbin\.exe$' |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw 'dumpbin.exe was not found' }
+          $dependencies = (& $dumpbin /dependents ./build/bin/Release/history_ui.exe) -join "`n"
+          if ($dependencies -match 'rapid_ocr\.dll') { throw 'history_ui.exe still imports rapid_ocr.dll' }
+          if ($dependencies -notmatch 'opencv_world4100\.dll') { throw 'Official OpenCV world4100 was not linked' }
+          if ($dependencies -match 'opencv_(world|core|imgproc|imgcodecs)(?!4100)') {
+            throw 'A non-4.10 OpenCV runtime was linked'
+          }
+
       - name: Package release
         id: package
         shell: pwsh
         run: ./tools/package_release.ps1 -BuildDirectory ./build -OutputDirectory ./dist -Version $env:RELEASE_VERSION
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: history-assistant-${{ env.RELEASE_VERSION }}-windows-x64
           path: |
