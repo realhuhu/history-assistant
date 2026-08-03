@@ -9,7 +9,6 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QSet>
 
 #include <opencv2/core.hpp>
 
@@ -192,6 +191,57 @@ bool Controller::waitFor(const std::function<bool(const Snapshot &)> &predicate,
     return false;
 }
 
+int Controller::untilAny(const QVector<UntilAnyCondition> &conditions,
+                         int timeoutMs, Snapshot *snapshot, QString *error) {
+    if (conditions.isEmpty()) {
+        if (error) *error = "untilAny 没有可等待的条件";
+        return -1;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(1, timeoutMs));
+    Snapshot lastValid;
+    QString lastError;
+    while (!stopRequested_ && std::chrono::steady_clock::now() < deadline) {
+        Snapshot current = scan();
+        if (current.ok) {
+            lastValid = current;
+        } else {
+            lastError = current.error;
+        }
+
+        // Conditions may inspect native windows and therefore must also run
+        // when the mini-program capture itself temporarily fails.
+        for (int index = 0; index < conditions.size(); ++index) {
+            if (conditions[index].predicate && conditions[index].predicate(current)) {
+                emitEvent("until_any_satisfied", {
+                        {"condition", conditions[index].name},
+                        {"index", index}
+                });
+                if (snapshot) {
+                    if (current.ok) *snapshot = std::move(current);
+                    else if (lastValid.ok) *snapshot = std::move(lastValid);
+                }
+                return index;
+            }
+        }
+        pauseMs(180);
+    }
+
+    if (snapshot && lastValid.ok) *snapshot = std::move(lastValid);
+    if (error) {
+        if (stopRequested_) {
+            *error = "收到停止请求";
+        } else {
+            QStringList names;
+            for (const UntilAnyCondition &condition: conditions) names.append(condition.name);
+            *error = "untilAny 等待超时（" + names.join(" / ") + "）";
+            if (!lastError.isEmpty()) *error += "；最后错误：" + lastError;
+        }
+    }
+    return -1;
+}
+
 Controller::PageKind Controller::classify(const Snapshot &snapshot) const {
     if (!snapshot.ok) return PageKind::Unknown;
     if (contains(snapshot, "再战一局") || contains(snapshot, "千秋万代")) return PageKind::Result;
@@ -199,6 +249,23 @@ Controller::PageKind Controller::classify(const Snapshot &snapshot) const {
     if (contains(snapshot, "组建朝堂")) return PageKind::Game;
     if (contains(snapshot, "普通模式") && contains(snapshot, "历史大乱斗")) return PageKind::Home;
     return PageKind::Unknown;
+}
+
+bool Controller::isAdvertisementPage(const Snapshot &snapshot) const {
+    if (!snapshot.ok) return false;
+
+    // The game page itself contains a “观看广告” button. Only treat ad-like
+    // text as an ad page after the normal game shell has disappeared.
+    const bool gameShell = contains(snapshot, "组建朝堂") ||
+                           contains(snapshot, "请选择1位人才点击入朝") ||
+                           contains(snapshot, "抽下一签") ||
+                           contains(snapshot, "选择国策");
+    if (gameShell) return false;
+    return contains(snapshot, "广告") ||
+           contains(snapshot, "跳过") ||
+           contains(snapshot, "查看详情") ||
+           contains(snapshot, "了解详情") ||
+           contains(snapshot, "秒后可关闭");
 }
 
 QString Controller::normalized(const QString &text) const {
@@ -694,51 +761,161 @@ bool Controller::acquireShareReroll(Snapshot *snapshot, QString *error) {
         return false;
     }
     Snapshot current = snapshot ? *snapshot : scan();
-    flow::WindowFilter popupFilter;
-    popupFilter.title = "微信发送给";
-    popupFilter.exactTitle = true;
-    popupFilter.includeInvisible = true;
-    QSet<HWND> existing;
-    for (const flow::WindowInfo &window: flow::enumerateTopLevelWindows(popupFilter)) existing.insert(window.hwnd);
+    if (!current.ok) {
+        if (error) *error = current.error.isEmpty() ? "分享前无法识别当前页面" : current.error;
+        return false;
+    }
 
+    // This operation is intentionally not retried. The share callback removes
+    // the share button immediately; clicking its remembered position again can
+    // hit the adjacent rewarded-ad button after the layout recenters.
+    const flow::OcrToken *shareToken = findText(current, "分享给好友", 190, 270);
+    if (!shareToken || normalized(shareToken->text).contains(normalized("广告"))) {
+        if (error) *error = "当前帧OCR未可靠识别“分享给好友”，拒绝使用历史坐标";
+        return false;
+    }
+
+    flow::WindowFilter allWindowsFilter;
+    allWindowsFilter.includeInvisible = true;
+    const auto nativeWindows = [this, &allWindowsFilter]() {
+        QVector<flow::WindowInfo> windows = flow::enumerateTopLevelWindows(allWindowsFilter);
+        if (flow::isValidWindow(rootHwnd_)) {
+            windows += flow::enumerateDescendantWindows(rootHwnd_);
+        }
+        return windows;
+    };
+    QHash<HWND, bool> windowsBefore;
+    for (const flow::WindowInfo &window: nativeWindows()) {
+        windowsBefore.insert(window.hwnd, window.visible);
+    }
+    const flow::WindowInfo rootInfo = flow::inspectWindow(rootHwnd_);
+    const QString wechatProcess = rootInfo.processName;
     const HWND foregroundBeforeShare = GetForegroundWindow();
+
+    if (!clickPoint(shareToken->center, "分享给好友(单次)", error)) return false;
+
     HWND popup = nullptr;
-    if (!clickTextUntil(
-                &current, "分享给好友",
-                [&popup, &popupFilter, &existing](const Snapshot &) {
-                    for (const flow::WindowInfo &window:
-                         flow::enumerateTopLevelWindows(popupFilter)) {
-                        if (!existing.contains(window.hwnd) && window.title == "微信发送给") {
-                            popup = window.hwnd;
-                            return true;
-                        }
-                    }
-                    return false;
-                },
-                6000, 700, error, 190, 270)) return false;
-    const flow::WindowInfo popupInfo = flow::inspectWindow(popup);
-    if (popupInfo.title != "微信发送给") {
-        if (error) *error = "分享窗口标题严格校验失败";
+    HWND advertisementWindow = nullptr;
+    auto findNewNativeWindow = [&](bool advertisement) {
+        for (const flow::WindowInfo &window: nativeWindows()) {
+            const bool newlyVisible = window.visible &&
+                    (!windowsBefore.contains(window.hwnd) || !windowsBefore.value(window.hwnd));
+            if (!newlyVisible) continue;
+            if (window.title == "微信发送给") {
+                if (!advertisement) {
+                    popup = window.hwnd;
+                    return true;
+                }
+                continue;
+            }
+            if (!advertisement) continue;
+
+            const QString identity = normalized(window.title + window.className);
+            const bool explicitAd = identity.contains(normalized("广告")) ||
+                                    identity.contains("rewardedvideo") ||
+                                    identity.contains("rewardvideo");
+            const bool wechatFamily = window.processName.startsWith(
+                    "WeChat", Qt::CaseInsensitive) || window.root == rootHwnd_;
+            const bool newMiniProgramSurface = window.root == rootHwnd_ &&
+                    window.hwnd != targetHwnd_ &&
+                    (identity.contains("chromerenderwidgethosthwnd") ||
+                     identity.contains("reward") || identity.contains("video"));
+            const bool newWechatForeground = !wechatProcess.isEmpty() &&
+                    window.processName.compare(wechatProcess, Qt::CaseInsensitive) == 0 &&
+                    GetForegroundWindow() == window.hwnd;
+            if ((explicitAd && wechatFamily) || newMiniProgramSurface || newWechatForeground) {
+                advertisementWindow = window.hwnd;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool rewardSeen = false;
+    std::chrono::steady_clock::time_point rewardSeenAt;
+    const auto rewardStable = [this, &rewardSeen, &rewardSeenAt](const Snapshot &page) {
+        if (!page.ok || !contains(page, "免费重转1次")) {
+            rewardSeen = false;
+            return false;
+        }
+        if (!rewardSeen) {
+            rewardSeen = true;
+            rewardSeenAt = std::chrono::steady_clock::now();
+            return false;
+        }
+        return std::chrono::steady_clock::now() - rewardSeenAt >= std::chrono::milliseconds(450);
+    };
+
+    QVector<UntilAnyCondition> initialConditions{
+            {"advertisement", [this, &findNewNativeWindow](const Snapshot &page) {
+                 return isAdvertisementPage(page) || findNewNativeWindow(true);
+             }},
+            {"share-popup", [&findNewNativeWindow](const Snapshot &) {
+                 return findNewNativeWindow(false);
+             }},
+            {"reroll-reward", rewardStable}
+    };
+    int outcome = untilAny(initialConditions, 6500, &current, error);
+    if (outcome < 0) {
+        if (snapshot && current.ok) *snapshot = current;
         return false;
     }
-    QString closeError;
-    if (!flow::closeWindow(popup, "微信发送给", 3000, &closeError)) {
-        if (error) *error = closeError;
+    if (outcome == 0) {
+        emitEvent("advertisement_detected", {
+                {"hwnd", flow::hwndToString(advertisementWindow)},
+                {"message", "检测到广告页面，任务立即退出"}
+        });
+        if (error) *error = "检测到广告页面，任务已安全退出";
+        if (snapshot && current.ok) *snapshot = current;
         return false;
     }
-    const HWND foregroundAfterClose = GetForegroundWindow();
-    if (foregroundBeforeShare && IsWindow(foregroundBeforeShare) &&
-        foregroundAfterClose != foregroundBeforeShare &&
-        (foregroundAfterClose == rootHwnd_ || foregroundAfterClose == targetHwnd_)) {
-        SetForegroundWindow(foregroundBeforeShare);
+
+    if (outcome == 1) {
+        const flow::WindowInfo popupInfo = flow::inspectWindow(popup);
+        if (popupInfo.title != "微信发送给") {
+            if (error) *error = "分享窗口标题严格校验失败";
+            if (snapshot && current.ok) *snapshot = current;
+            return false;
+        }
+        QString closeError;
+        if (!flow::closeWindow(popup, "微信发送给", 3000, &closeError)) {
+            if (error) *error = closeError;
+            if (snapshot && current.ok) *snapshot = current;
+            return false;
+        }
+        const HWND foregroundAfterClose = GetForegroundWindow();
+        if (foregroundBeforeShare && IsWindow(foregroundBeforeShare) &&
+            foregroundAfterClose != foregroundBeforeShare &&
+            (foregroundAfterClose == rootHwnd_ || foregroundAfterClose == targetHwnd_)) {
+            SetForegroundWindow(foregroundBeforeShare);
+        }
+        emitEvent("share_popup_closed", {{"hwnd", flow::hwndToString(popup)},
+                                          {"process", popupInfo.processName},
+                                          {"foregroundRestored", GetForegroundWindow() == foregroundBeforeShare}});
+
+        QVector<UntilAnyCondition> afterCloseConditions{
+                {"advertisement", [this, &findNewNativeWindow](const Snapshot &page) {
+                     return isAdvertisementPage(page) || findNewNativeWindow(true);
+                 }},
+                {"reroll-reward", rewardStable}
+        };
+        outcome = untilAny(afterCloseConditions, 5000, &current, error);
+        if (outcome < 0) {
+            if (snapshot && current.ok) *snapshot = current;
+            return false;
+        }
+        if (outcome == 0) {
+            emitEvent("advertisement_detected", {
+                    {"hwnd", flow::hwndToString(advertisementWindow)},
+                    {"message", "关闭分享窗口后检测到广告页面，任务立即退出"}
+            });
+            if (error) *error = "检测到广告页面，任务已安全退出";
+            if (snapshot && current.ok) *snapshot = current;
+            return false;
+        }
     }
+
     shareUsed_ = true;
-    emitEvent("share_popup_closed", {{"hwnd", flow::hwndToString(popup)},
-                                      {"process", popupInfo.processName},
-                                      {"foregroundRestored", GetForegroundWindow() == foregroundBeforeShare}});
-    if (!waitFor([this](const Snapshot &page) {
-            return contains(page, "免费重转1次");
-        }, 5000, &current, error)) return false;
     if (snapshot) *snapshot = std::move(current);
     return true;
 }
@@ -750,7 +927,10 @@ bool Controller::performReroll(DecisionType type, Snapshot *snapshot, QString *e
     }
     Snapshot current = snapshot ? *snapshot : scan();
     if (rerollsUsed_ == 1 && !shareUsed_) {
-        if (!acquireShareReroll(&current, error)) return false;
+        if (!acquireShareReroll(&current, error)) {
+            if (snapshot) *snapshot = std::move(current);
+            return false;
+        }
     }
     if (!contains(current, "免费重转1次")) {
         if (!waitFor([this](const Snapshot &page) {
@@ -913,7 +1093,10 @@ Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *err
         }
         if (decision.type == DecisionType::RerollFaction ||
             decision.type == DecisionType::RerollStroke) {
-            if (!performReroll(decision.type, &current, error)) return GameOutcome::Fatal;
+            if (!performReroll(decision.type, &current, error)) {
+                if (snapshot) *snapshot = std::move(current);
+                return GameOutcome::Fatal;
+            }
             continue;
         }
         const HeroPickOutcome pickOutcome = findAndPickHero(decision, &current, error);
@@ -1113,6 +1296,8 @@ void Controller::emitConciseEvent(const QString &event, const QJsonObject &detai
     } else if (event == "hero_search_restart") {
         output = QString("OCR未能可靠确认目标人物“%1”，放弃当前局并重新开始；任务继续运行。\n")
                 .arg(details.value("hero").toString());
+    } else if (event == "advertisement_detected") {
+        output = "检测到广告页面：任务立即退出，不观看广告，也不继续点击。\n";
     } else if (event == "result_retry") {
         const bool achieved = details.value("achieved").toBool();
         output = QString("[第 %1 局结算] 是否继续：是；原因：%2\n")

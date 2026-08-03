@@ -10,6 +10,7 @@
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
+#include <QVector>
 
 #include <atomic>
 #include <functional>
@@ -58,10 +59,18 @@ private:
     enum class GameOutcome { Restarted, ResultReady, Fatal };
     enum class HeroPickOutcome { Picked, Restarted, Fatal };
 
+    struct UntilAnyCondition {
+        QString name;
+        std::function<bool(const Snapshot &)> predicate;
+    };
+
     Snapshot scan();
     bool waitFor(const std::function<bool(const Snapshot &)> &predicate,
                  int timeoutMs, Snapshot *snapshot, QString *error);
+    int untilAny(const QVector<UntilAnyCondition> &conditions,
+                 int timeoutMs, Snapshot *snapshot, QString *error);
     PageKind classify(const Snapshot &snapshot) const;
+    bool isAdvertisementPage(const Snapshot &snapshot) const;
     bool contains(const Snapshot &snapshot, const QString &text) const;
     const flow::OcrToken *findText(const Snapshot &snapshot, const QString &text,
                                    int minY = -1, int maxY = -1,
