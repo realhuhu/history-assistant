@@ -71,8 +71,8 @@ private:
                  int timeoutMs, Snapshot *snapshot, QString *error);
     PageKind classify(const Snapshot &snapshot) const;
     bool isAdvertisementPage(const Snapshot &snapshot) const;
-    HWND findNativeAdvertisement(QString *evidence = nullptr) const;
-    bool abortForAdvertisement(QString *error = nullptr);
+    HWND findNativeAdvertisement(QString *evidence = nullptr, QPoint *closePoint = nullptr);
+    bool ensureAdvertisementClosed(bool *recovered = nullptr, QString *error = nullptr);
     bool isMidgameStateReset(const Snapshot &snapshot) const;
     bool contains(const Snapshot &snapshot, const QString &text) const;
     const flow::OcrToken *findText(const Snapshot &snapshot, const QString &text,
@@ -116,6 +116,7 @@ private:
     bool drawNext(Snapshot *snapshot, QString *error);
     bool choosePolicy(Snapshot *snapshot, QString *error);
     bool restartFromGame(Snapshot *snapshot, QString *error);
+    bool restartInvalidatedGame(Snapshot *snapshot, QString *error);
     bool playAgain(Snapshot *snapshot, QString *error);
     GameOutcome playOneGame(Snapshot *snapshot, QString *error);
 
@@ -146,6 +147,8 @@ private:
     bool advertisementDetected_ = false;
     HWND advertisementHwnd_ = nullptr;
     QString advertisementEvidence_;
+    int advertisementsClosed_ = 0;
+    bool gameRestartRequired_ = false;
     std::atomic_bool stopRequested_{false};
 };
 

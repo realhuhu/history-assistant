@@ -96,8 +96,11 @@ bool Controller::discoverWindow(QString *error) {
     }
 
     // A rewarded-video overlay can replace the renderer with a full-size
-    // native D3D child. Detect it before falling back to manual window pick.
-    if (!targetHwnd_ && rootHwnd_ && abortForAdvertisement(error)) return false;
+    // native D3D child. Close it and wait for the renderer before manual pick.
+    if (!targetHwnd_ && rootHwnd_) {
+        bool recovered = false;
+        if (!ensureAdvertisementClosed(&recovered, error)) return false;
+    }
 
     if (!targetHwnd_ && options_.manualWindowFallback) {
         emitEvent("window_pick_required", {{"message", "请点击“历史大乱斗”小程序窗口"}});
@@ -147,7 +150,8 @@ bool Controller::discoverWindow(QString *error) {
 
 Controller::Snapshot Controller::scan() {
     Snapshot snapshot;
-    if (abortForAdvertisement(&snapshot.error)) return snapshot;
+    bool advertisementRecovered = false;
+    if (!ensureAdvertisementClosed(&advertisementRecovered, &snapshot.error)) return snapshot;
     if (!flow::isValidWindow(targetHwnd_)) {
         snapshot.error = "目标HWND已经失效";
         return snapshot;
@@ -169,13 +173,33 @@ Controller::Snapshot Controller::scan() {
     snapshot.tokens = result.tokens;
     clientWidth_ = snapshot.width;
     clientHeight_ = snapshot.height;
-    remember(snapshot);
-    if (isMidgameStateReset(snapshot)) {
-        advertisementDetected_ = true;
-        advertisementEvidence_ = "已选1至5人时页面回退到空阵容第1/6抽";
+
+    // The overlay can finish loading between the native-window precheck and
+    // this capture. Stop normal click-until actions from using a stale game
+    // frame and hand control back to the advertisement recovery path.
+    if (isAdvertisementPage(snapshot)) {
+        bool recoveredAfterCapture = false;
+        if (!ensureAdvertisementClosed(&recoveredAfterCapture, &snapshot.error)) {
+            snapshot.ok = false;
+            return snapshot;
+        }
+        if (recoveredAfterCapture) return scan();
         snapshot.ok = false;
-        snapshot.error = "检测到对局状态回退到第1抽（可能由广告页切换导致），任务已安全退出";
-        emitEvent("advertisement_detected", {
+        snapshot.error = "广告页面仍在加载，等待识别关闭控件";
+        return snapshot;
+    }
+
+    remember(snapshot);
+    const bool returnedHomeAfterAdvertisement = advertisementRecovered && gamesStarted_ > 0 &&
+            classify(snapshot) == PageKind::Home;
+    if (isMidgameStateReset(snapshot) || returnedHomeAfterAdvertisement) {
+        gameRestartRequired_ = true;
+        advertisementEvidence_ = returnedHomeAfterAdvertisement ?
+                "广告关闭后当前自动对局返回了首页" :
+                "已选1至5人时页面回退到空阵容第1/6抽";
+        snapshot.ok = false;
+        snapshot.error = "广告关闭后当前对局状态失效，需要放弃本局并重开";
+        emitEvent("advertisement_state_reset", {
                 {"hwnd", flow::hwndToString(advertisementHwnd_)},
                 {"evidence", advertisementEvidence_},
                 {"message", snapshot.error}
@@ -190,6 +214,10 @@ bool Controller::waitFor(const std::function<bool(const Snapshot &)> &predicate,
     QString lastError;
     while (!stopRequested_ && std::chrono::steady_clock::now() < deadline) {
         Snapshot current = scan();
+        if (gameRestartRequired_) {
+            if (error) *error = current.error;
+            return false;
+        }
         if (advertisementDetected_) {
             if (error) *error = current.error.isEmpty() ?
                     "检测到广告页面，任务已安全退出" : current.error;
@@ -225,6 +253,11 @@ int Controller::untilAny(const QVector<UntilAnyCondition> &conditions,
     QString lastError;
     while (!stopRequested_ && std::chrono::steady_clock::now() < deadline) {
         Snapshot current = scan();
+        if (gameRestartRequired_) {
+            if (snapshot && lastValid.ok) *snapshot = std::move(lastValid);
+            if (error) *error = current.error;
+            return -1;
+        }
         if (advertisementDetected_) {
             if (snapshot && lastValid.ok) *snapshot = std::move(lastValid);
             if (error) *error = current.error.isEmpty() ?
@@ -281,22 +314,25 @@ Controller::PageKind Controller::classify(const Snapshot &snapshot) const {
 bool Controller::isAdvertisementPage(const Snapshot &snapshot) const {
     if (!snapshot.ok) return false;
 
-    // The game page itself contains a “观看广告” button. Only treat ad-like
-    // text as an ad page after the normal game shell has disappeared.
-    const bool gameShell = contains(snapshot, "组建朝堂") ||
-                           contains(snapshot, "请选择1位人才点击入朝") ||
-                           contains(snapshot, "抽下一签") ||
-                           contains(snapshot, "选择国策");
-    if (gameShell) return false;
+    // Normal pages can contain both “观看广告” and explanatory text about ads.
+    // An advertisement must first have replaced every known game shell.
+    const bool normalPage = classify(snapshot) != PageKind::Unknown ||
+                            contains(snapshot, "请选择1位人才点击入朝") ||
+                            contains(snapshot, "抽下一签") ||
+                            contains(snapshot, "选择国策");
+    if (normalPage) return false;
     return contains(snapshot, "广告") ||
+           contains(snapshot, "已获得奖励") ||
            contains(snapshot, "跳过") ||
            contains(snapshot, "查看详情") ||
            contains(snapshot, "了解详情") ||
+           contains(snapshot, "进入小游戏") ||
            contains(snapshot, "秒后可关闭");
 }
 
-HWND Controller::findNativeAdvertisement(QString *evidence) const {
+HWND Controller::findNativeAdvertisement(QString *evidence, QPoint *closePoint) {
     if (evidence) evidence->clear();
+    if (closePoint) *closePoint = QPoint(-1, -1);
     if (!flow::isValidWindow(rootHwnd_)) return nullptr;
 
     const flow::WindowInfo root = flow::inspectWindow(rootHwnd_);
@@ -318,12 +354,40 @@ HWND Controller::findNativeAdvertisement(QString *evidence) const {
         const bool explicitAd = identity.contains(normalized("广告")) ||
                                 identity.contains("rewardedvideo") ||
                                 identity.contains("rewardvideo");
-        if ((intermediateD3d && coversClient && crossProcess && rendererDetached) ||
+        bool confirmedByOcr = false;
+        QPoint recognizedClose(-1, -1);
+        int tokenCount = 0;
+        if (intermediateD3d && coversClient && crossProcess) {
+            const flow::CaptureResult capture = flow::captureWindow(window.hwnd);
+            if (capture.ok) {
+                const flow::OcrRunResult ocrResult = ocr_.recognize(capture.image);
+                Snapshot overlay;
+                overlay.ok = ocrResult.ok;
+                overlay.width = capture.image.cols;
+                overlay.height = capture.image.rows;
+                overlay.tokens = ocrResult.tokens;
+                tokenCount = overlay.tokens.size();
+                confirmedByOcr = isAdvertisementPage(overlay);
+                if (confirmedByOcr) {
+                    // Closing before the reward timer ends opens a confirmation
+                    // sheet. Prefer “放弃” there; repeatedly clicking the top
+                    // close button only reopens/retains the sheet forever.
+                    const flow::OcrToken *dismiss = findText(overlay, "放弃", 300, 560, true);
+                    if (!dismiss) dismiss = findText(overlay, "关闭", 0, 120, true);
+                    if (dismiss) recognizedClose = dismiss->center;
+                }
+            }
+        }
+        if ((intermediateD3d && coversClient && crossProcess && confirmedByOcr) ||
             (explicitAd && coversClient)) {
+            if (closePoint) *closePoint = recognizedClose;
             if (evidence) {
-                *evidence = QString("class=%1, pid=%2, rootPid=%3, size=%4x%5, rendererDetached=%6")
+                *evidence = QString("class=%1, pid=%2, rootPid=%3, size=%4x%5, rendererDetached=%6, "
+                                    "ocrConfirmed=%7, tokenCount=%8, close=(%9,%10)")
                         .arg(window.className).arg(window.pid).arg(root.pid)
-                        .arg(width).arg(height).arg(rendererDetached ? "true" : "false");
+                        .arg(width).arg(height).arg(rendererDetached ? "true" : "false")
+                        .arg(confirmedByOcr ? "true" : "false").arg(tokenCount)
+                        .arg(recognizedClose.x()).arg(recognizedClose.y());
             }
             return window.hwnd;
         }
@@ -331,22 +395,126 @@ HWND Controller::findNativeAdvertisement(QString *evidence) const {
     return nullptr;
 }
 
-bool Controller::abortForAdvertisement(QString *error) {
-    if (!advertisementDetected_) {
-        QString evidence;
-        const HWND window = findNativeAdvertisement(&evidence);
-        if (!window) return false;
+bool Controller::ensureAdvertisementClosed(bool *recovered, QString *error) {
+    if (recovered) *recovered = false;
+    if (advertisementDetected_) {
+        if (error) *error = "自动关闭广告失败，任务已安全退出";
+        return false;
+    }
+
+    QString evidence;
+    QPoint closePoint;
+    const HWND window = findNativeAdvertisement(&evidence, &closePoint);
+    if (!window) return true;
+
+    advertisementHwnd_ = window;
+    advertisementEvidence_ = evidence;
+    const HWND foregroundBefore = GetForegroundWindow();
+    emitEvent("advertisement_closing", {
+            {"hwnd", flow::hwndToString(window)},
+            {"evidence", evidence}
+    });
+
+    // Intermediate D3D Window is a persistent GPU composition surface: after
+    // the ad closes it remains alive and starts showing the mini-program again.
+    // Never WM_CLOSE it. OCR the ad surface and dispatch its own close box to
+    // the root window, which is WeChat's actual mouse-input receiver.
+    QString closeError;
+    bool closeAccepted = false;
+    int closeAttempts = 0;
+    const auto closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+    while (!stopRequested_ && std::chrono::steady_clock::now() < closeDeadline) {
+        QString currentEvidence;
+        QPoint currentClose;
+        const HWND currentAdvertisement = findNativeAdvertisement(&currentEvidence, &currentClose);
+        if (!currentAdvertisement) {
+            closeAccepted = true;
+            break;
+        }
+        advertisementHwnd_ = currentAdvertisement;
+        advertisementEvidence_ = currentEvidence;
+        if (currentClose.x() >= 0 && currentClose.y() >= 0) {
+            ++closeAttempts;
+            if (!flow::click(rootHwnd_, currentClose, &closeError)) break;
+            pauseMs(650);
+        } else {
+            closeError = "广告尚未出现可识别的关闭控件";
+            pauseMs(350);
+        }
+    }
+    if (!closeAccepted) {
         advertisementDetected_ = true;
-        advertisementHwnd_ = window;
-        advertisementEvidence_ = evidence;
+        if (error) *error = QString("45秒内未能点击广告自身的关闭控件：%1").arg(closeError);
         emitEvent("advertisement_detected", {
                 {"hwnd", flow::hwndToString(window)},
                 {"evidence", evidence},
-                {"message", "检测到微信原生广告覆盖层，任务立即退出"}
+                {"closeAttempts", closeAttempts},
+                {"message", error ? *error : closeError}
         });
+        return false;
     }
-    if (error) *error = "检测到广告页面，任务已安全退出";
-    return true;
+
+    const auto startedAt = std::chrono::steady_clock::now();
+    const auto notBefore = startedAt + std::chrono::milliseconds(2500);
+    const auto deadline = startedAt + std::chrono::seconds(25);
+    int stableReadyScans = 0;
+    while (!stopRequested_ && std::chrono::steady_clock::now() < deadline) {
+        const QVector<flow::WindowInfo> renderers = flow::findDescendantsByClass(
+                rootHwnd_, "Chrome_RenderWidgetHostHWND");
+        if (renderers.size() == 1 && renderers.first().visible &&
+            renderers.first().root == rootHwnd_ &&
+            !findNativeAdvertisement() &&
+            std::chrono::steady_clock::now() >= notBefore) {
+            targetHwnd_ = renderers.first().hwnd;
+            clientWidth_ = renderers.first().clientRect.right - renderers.first().clientRect.left;
+            clientHeight_ = renderers.first().clientRect.bottom - renderers.first().clientRect.top;
+            const flow::CaptureResult capture = flow::captureWindow(targetHwnd_);
+            if (capture.ok) {
+                const flow::OcrRunResult ocrResult = ocr_.recognize(capture.image);
+                Snapshot page;
+                page.ok = ocrResult.ok;
+                page.width = capture.image.cols;
+                page.height = capture.image.rows;
+                page.tokens = ocrResult.tokens;
+                const bool pageReady = page.ok &&
+                        (contains(page, "组建朝堂") ||
+                         (contains(page, "普通模式") && contains(page, "历史大乱斗")) ||
+                         contains(page, "选择治国方略") || contains(page, "再战一局"));
+                stableReadyScans = pageReady ? stableReadyScans + 1 : 0;
+                if (stableReadyScans >= 2) {
+                    ++advertisementsClosed_;
+                    if (recovered) *recovered = true;
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - startedAt).count();
+                    emitEvent("advertisement_closed", {
+                            {"hwnd", flow::hwndToString(window)},
+                            {"targetHwnd", flow::hwndToString(targetHwnd_)},
+                            {"elapsedMs", static_cast<qint64>(elapsed)},
+                            {"closeAttempts", closeAttempts},
+                            {"foregroundUnchanged", GetForegroundWindow() == foregroundBefore},
+                            {"closedCount", advertisementsClosed_}
+                    });
+                    return true;
+                }
+            } else {
+                stableReadyScans = 0;
+            }
+        } else {
+            stableReadyScans = 0;
+        }
+        pauseMs(300);
+    }
+
+    advertisementDetected_ = true;
+    const QString failure = stopRequested_ ? "收到停止请求" :
+            "广告窗口已关闭，但25秒内未恢复可识别的小程序页面";
+    if (error) *error = failure;
+    emitEvent("advertisement_detected", {
+            {"hwnd", flow::hwndToString(window)},
+            {"evidence", evidence},
+            {"message", failure}
+    });
+    return false;
 }
 
 bool Controller::isMidgameStateReset(const Snapshot &snapshot) const {
@@ -459,7 +627,12 @@ void Controller::remember(const Snapshot &snapshot) {
 }
 
 bool Controller::clickPoint(QPoint point, const QString &label, QString *error) {
-    if (abortForAdvertisement(error)) return false;
+    bool advertisementRecovered = false;
+    if (!ensureAdvertisementClosed(&advertisementRecovered, error)) return false;
+    if (advertisementRecovered) {
+        if (error) *error = "广告已自动关闭，需要重新识别点击位置";
+        return false;
+    }
     const HWND foregroundBefore = GetForegroundWindow();
     if (!flow::click(targetHwnd_, point, error)) return false;
     pauseMs(80);
@@ -497,6 +670,11 @@ bool Controller::repeatActionUntil(
     int attempts = 0;
 
     while (!stopRequested_ && std::chrono::steady_clock::now() < deadline) {
+        if (gameRestartRequired_) {
+            if (snapshot && current.ok) *snapshot = std::move(current);
+            if (error) *error = "广告关闭后对局状态失效，需要重开当前局";
+            return false;
+        }
         if (advertisementDetected_) {
             if (snapshot && current.ok) *snapshot = std::move(current);
             if (error) *error = "检测到广告页面，任务已安全退出";
@@ -516,6 +694,11 @@ bool Controller::repeatActionUntil(
 
         QString actionError;
         const bool sent = action(current, &actionError);
+        if (gameRestartRequired_) {
+            if (snapshot && current.ok) *snapshot = std::move(current);
+            if (error) *error = "广告关闭后对局状态失效，需要重开当前局";
+            return false;
+        }
         if (advertisementDetected_) {
             if (snapshot && current.ok) *snapshot = std::move(current);
             if (error) *error = actionError.isEmpty() ?
@@ -535,6 +718,11 @@ bool Controller::repeatActionUntil(
         while (!stopRequested_ && std::chrono::steady_clock::now() < observeUntil) {
             pauseMs(180);
             Snapshot observed = scan();
+            if (gameRestartRequired_) {
+                if (snapshot && current.ok) *snapshot = std::move(current);
+                if (error) *error = observed.error;
+                return false;
+            }
             if (advertisementDetected_) {
                 if (snapshot && current.ok) *snapshot = std::move(current);
                 if (error) *error = observed.error.isEmpty() ?
@@ -614,8 +802,14 @@ bool Controller::ensureHome(Snapshot *snapshot, QString *error) {
         if (snapshot) *snapshot = std::move(current);
         return true;
     }
-    if (!clickPointUntil(
-                &current, scaledPoint(21, 41), "返回首页",
+    if (!repeatActionUntil(
+                &current, "返回首页",
+                [this](const Snapshot &, QString *actionError) {
+                    // The mini-program navigation control is owned by the root
+                    // window. Sending this coordinate to the renderer can tear
+                    // down that child without completing the navigation.
+                    return flow::click(rootHwnd_, scaledPoint(21, 41), actionError);
+                },
                 [this](const Snapshot &page) { return contains(page, "普通模式"); },
                 6500, 900, error)) return false;
     if (snapshot) *snapshot = std::move(current);
@@ -970,18 +1164,32 @@ bool Controller::acquireShareReroll(Snapshot *snapshot, QString *error) {
         return false;
     }
     if (outcome == 0) {
-        advertisementDetected_ = true;
-        advertisementHwnd_ = advertisementWindow;
-        if (advertisementEvidence_.isEmpty()) {
-            advertisementEvidence_ = advertisementWindow ?
-                    "untilAny检测到新出现的微信广告窗口" : "untilAny通过页面OCR检测到广告";
+        bool recovered = false;
+        if (!ensureAdvertisementClosed(&recovered, error)) {
+            if (snapshot && current.ok) *snapshot = current;
+            return false;
         }
-        emitEvent("advertisement_detected", {
-                {"hwnd", flow::hwndToString(advertisementWindow)},
-                {"evidence", advertisementEvidence_},
-                {"message", "检测到广告页面，任务立即退出"}
-        });
-        if (error) *error = "检测到广告页面，任务已安全退出";
+        if (!recovered) {
+            advertisementDetected_ = true;
+            advertisementHwnd_ = advertisementWindow;
+            advertisementEvidence_ = advertisementWindow ?
+                    "untilAny检测到广告窗口，但全局恢复器无法确认其类型" :
+                    "untilAny仅通过页面OCR检测到广告，未找到可关闭的原生覆盖层";
+            if (error) *error = "检测到广告，但无法定位可安全关闭的原生覆盖层";
+            emitEvent("advertisement_detected", {
+                    {"hwnd", flow::hwndToString(advertisementWindow)},
+                    {"evidence", advertisementEvidence_},
+                    {"message", error ? *error : advertisementEvidence_}
+            });
+            if (snapshot && current.ok) *snapshot = current;
+            return false;
+        }
+        // A share click that opened an ad is not known to have granted the
+        // reroll. Preserve continuous operation by abandoning only this game;
+        // the outer game loop will re-enter normal mode automatically.
+        current = scan();
+        gameRestartRequired_ = true;
+        if (error) *error = "分享奖励流程误入广告，广告已关闭；重开当前局";
         if (snapshot && current.ok) *snapshot = current;
         return false;
     }
@@ -1021,18 +1229,29 @@ bool Controller::acquireShareReroll(Snapshot *snapshot, QString *error) {
             return false;
         }
         if (outcome == 0) {
-            advertisementDetected_ = true;
-            advertisementHwnd_ = advertisementWindow;
-            if (advertisementEvidence_.isEmpty()) {
-                advertisementEvidence_ = advertisementWindow ?
-                        "untilAny检测到新出现的微信广告窗口" : "untilAny通过页面OCR检测到广告";
+            bool recovered = false;
+            if (!ensureAdvertisementClosed(&recovered, error)) {
+                if (snapshot && current.ok) *snapshot = current;
+                return false;
             }
-            emitEvent("advertisement_detected", {
-                    {"hwnd", flow::hwndToString(advertisementWindow)},
-                    {"evidence", advertisementEvidence_},
-                    {"message", "关闭分享窗口后检测到广告页面，任务立即退出"}
-            });
-            if (error) *error = "检测到广告页面，任务已安全退出";
+            if (!recovered) {
+                advertisementDetected_ = true;
+                advertisementHwnd_ = advertisementWindow;
+                advertisementEvidence_ = advertisementWindow ?
+                        "关闭分享窗口后检测到广告窗口，但全局恢复器无法确认其类型" :
+                        "关闭分享窗口后仅通过页面OCR检测到广告";
+                if (error) *error = "关闭分享窗口后检测到广告，但无法安全定位覆盖层";
+                emitEvent("advertisement_detected", {
+                        {"hwnd", flow::hwndToString(advertisementWindow)},
+                        {"evidence", advertisementEvidence_},
+                        {"message", error ? *error : advertisementEvidence_}
+                });
+                if (snapshot && current.ok) *snapshot = current;
+                return false;
+            }
+            current = scan();
+            gameRestartRequired_ = true;
+            if (error) *error = "分享窗口关闭后误入广告，广告已关闭；重开当前局";
             if (snapshot && current.ok) *snapshot = current;
             return false;
         }
@@ -1171,6 +1390,22 @@ bool Controller::restartFromGame(Snapshot *snapshot, QString *error) {
     return true;
 }
 
+bool Controller::restartInvalidatedGame(Snapshot *snapshot, QString *error) {
+    if (!gameRestartRequired_) return false;
+    const QStringList abandonedSlots = slots_;
+    gameRestartRequired_ = false;
+    resetGameState();
+    Snapshot home;
+    if (!restartFromGame(&home, error)) return false;
+    emitEvent("advertisement_game_restarted", {
+            {"reason", "state_reset_after_advertisement"},
+            {"abandonedSlots", slotsJson(abandonedSlots)},
+            {"closedCount", advertisementsClosed_}
+    });
+    if (snapshot) *snapshot = std::move(home);
+    return true;
+}
+
 bool Controller::playAgain(Snapshot *snapshot, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
     if (!clickTextUntil(
@@ -1184,6 +1419,11 @@ bool Controller::playAgain(Snapshot *snapshot, QString *error) {
 Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
     while (!stopRequested_) {
+        if (gameRestartRequired_) {
+            if (!restartInvalidatedGame(&current, error)) return GameOutcome::Fatal;
+            if (snapshot) *snapshot = std::move(current);
+            return GameOutcome::Restarted;
+        }
         if (slots_.count(QString()) == 0) {
             if (!validateTarget(error)) return GameOutcome::Fatal;
             if (!choosePolicy(&current, error)) return GameOutcome::Fatal;
@@ -1217,19 +1457,35 @@ Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *err
         if (decision.type == DecisionType::RerollFaction ||
             decision.type == DecisionType::RerollStroke) {
             if (!performReroll(decision.type, &current, error)) {
+                if (gameRestartRequired_ && restartInvalidatedGame(&current, error)) {
+                    if (snapshot) *snapshot = std::move(current);
+                    return GameOutcome::Restarted;
+                }
                 if (snapshot) *snapshot = std::move(current);
                 return GameOutcome::Fatal;
             }
             continue;
         }
         const HeroPickOutcome pickOutcome = findAndPickHero(decision, &current, error);
-        if (pickOutcome == HeroPickOutcome::Fatal) return GameOutcome::Fatal;
+        if (pickOutcome == HeroPickOutcome::Fatal) {
+            if (gameRestartRequired_ && restartInvalidatedGame(&current, error)) {
+                if (snapshot) *snapshot = std::move(current);
+                return GameOutcome::Restarted;
+            }
+            return GameOutcome::Fatal;
+        }
         if (pickOutcome == HeroPickOutcome::Restarted) {
             if (snapshot) *snapshot = std::move(current);
             return GameOutcome::Restarted;
         }
         if (slots_.count(QString()) == 0) continue;
-        if (!drawNext(&current, error)) return GameOutcome::Fatal;
+        if (!drawNext(&current, error)) {
+            if (gameRestartRequired_ && restartInvalidatedGame(&current, error)) {
+                if (snapshot) *snapshot = std::move(current);
+                return GameOutcome::Restarted;
+            }
+            return GameOutcome::Fatal;
+        }
     }
     if (error) *error = "收到停止请求";
     return GameOutcome::Fatal;
@@ -1420,7 +1676,14 @@ void Controller::emitConciseEvent(const QString &event, const QJsonObject &detai
         output = QString("OCR未能可靠确认目标人物“%1”，放弃当前局并重新开始；任务继续运行。\n")
                 .arg(details.value("hero").toString());
     } else if (event == "advertisement_detected") {
-        output = "检测到广告页面：任务立即退出，不观看广告，也不继续点击。\n";
+        output = "广告自动关闭失败：任务停止并保存诊断。\n";
+    } else if (event == "advertisement_closing") {
+        output = "检测到广告页面：正在后台关闭并等待小程序恢复。\n";
+    } else if (event == "advertisement_closed") {
+        output = QString("广告已自动关闭，小程序在 %1 ms 后恢复；任务继续。\n")
+                .arg(details.value("elapsedMs").toVariant().toLongLong());
+    } else if (event == "advertisement_state_reset") {
+        output = "广告关闭后当前对局状态已失效：放弃本局并自动重开。\n";
     } else if (event == "result_retry") {
         const bool achieved = details.value("achieved").toBool();
         output = QString("[第 %1 局结算] 是否继续：是；原因：%2\n")
@@ -1523,7 +1786,9 @@ void Controller::saveFailure(const QString &reason, const Snapshot *snapshot) co
             {"advertisement", QJsonObject{
                     {"detected", advertisementDetected_},
                     {"hwnd", flow::hwndToString(advertisementHwnd_)},
-                    {"evidence", advertisementEvidence_}
+                    {"evidence", advertisementEvidence_},
+                    {"closedCount", advertisementsClosed_},
+                    {"gameRestartRequired", gameRestartRequired_}
             }}
     };
     QFile file(directory.filePath(stem + ".json"));
