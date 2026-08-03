@@ -190,9 +190,17 @@ Controller::Snapshot Controller::scan() {
     }
 
     remember(snapshot);
-    const bool returnedHomeAfterAdvertisement = advertisementRecovered && gamesStarted_ > 0 &&
+    const bool recoveredAdvertisementForSnapshot =
+            advertisementRecovered || advertisementRecoveryPending_;
+    const bool returnedHomeAfterAdvertisement = recoveredAdvertisementForSnapshot && gamesStarted_ > 0 &&
             classify(snapshot) == PageKind::Home;
-    if (isMidgameStateReset(snapshot) || returnedHomeAfterAdvertisement) {
+    const bool resetAfterAdvertisement = recoveredAdvertisementForSnapshot &&
+            isMidgameStateReset(snapshot);
+    // Consume the recovery marker on the first successfully recognized page.
+    // A normal strategy restart can also produce an empty first-draw page, but
+    // must never be classified as advertisement-induced state loss.
+    advertisementRecoveryPending_ = false;
+    if (resetAfterAdvertisement || returnedHomeAfterAdvertisement) {
         gameRestartRequired_ = true;
         advertisementEvidence_ = returnedHomeAfterAdvertisement ?
                 "广告关闭后当前自动对局返回了首页" :
@@ -483,6 +491,7 @@ bool Controller::ensureAdvertisementClosed(bool *recovered, QString *error) {
                 stableReadyScans = pageReady ? stableReadyScans + 1 : 0;
                 if (stableReadyScans >= 2) {
                     ++advertisementsClosed_;
+                    advertisementRecoveryPending_ = true;
                     if (recovered) *recovered = true;
                     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - startedAt).count();

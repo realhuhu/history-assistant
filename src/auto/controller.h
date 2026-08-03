@@ -148,6 +148,7 @@ private:
     HWND advertisementHwnd_ = nullptr;
     QString advertisementEvidence_;
     int advertisementsClosed_ = 0;
+    bool advertisementRecoveryPending_ = false;
     bool gameRestartRequired_ = false;
     std::atomic_bool stopRequested_{false};
 };
