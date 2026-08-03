@@ -71,6 +71,9 @@ private:
                  int timeoutMs, Snapshot *snapshot, QString *error);
     PageKind classify(const Snapshot &snapshot) const;
     bool isAdvertisementPage(const Snapshot &snapshot) const;
+    HWND findNativeAdvertisement(QString *evidence = nullptr) const;
+    bool abortForAdvertisement(QString *error = nullptr);
+    bool isMidgameStateReset(const Snapshot &snapshot) const;
     bool contains(const Snapshot &snapshot, const QString &text) const;
     const flow::OcrToken *findText(const Snapshot &snapshot, const QString &text,
                                    int minY = -1, int maxY = -1,
@@ -140,6 +143,9 @@ private:
     int gamesCompleted_ = 0;
     int successes_ = 0;
     QHash<QString, QPoint> rememberedPoints_;
+    bool advertisementDetected_ = false;
+    HWND advertisementHwnd_ = nullptr;
+    QString advertisementEvidence_;
     std::atomic_bool stopRequested_{false};
 };
 
