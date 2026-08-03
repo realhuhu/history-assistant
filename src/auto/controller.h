@@ -65,6 +65,7 @@ private:
     };
 
     Snapshot scan();
+    bool reconnectRenderer(int timeoutMs, QString *error);
     bool waitFor(const std::function<bool(const Snapshot &)> &predicate,
                  int timeoutMs, Snapshot *snapshot, QString *error);
     int untilAny(const QVector<UntilAnyCondition> &conditions,

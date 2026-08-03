@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(history_assistant VERSION 0.4.4 LANGUAGES CXX)
+project(history_assistant VERSION 0.4.5 LANGUAGES CXX)
 
 if (NOT WIN32)
     message(FATAL_ERROR "history-assistant currently supports Windows only")

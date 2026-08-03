@@ -153,13 +153,16 @@ Controller::Snapshot Controller::scan() {
     bool advertisementRecovered = false;
     if (!ensureAdvertisementClosed(&advertisementRecovered, &snapshot.error)) return snapshot;
     if (!flow::isValidWindow(targetHwnd_)) {
-        snapshot.error = "目标HWND已经失效";
-        return snapshot;
+        if (!reconnectRenderer(300000, &snapshot.error)) return snapshot;
     }
-    const flow::CaptureResult capture = flow::captureWindow(targetHwnd_);
+    flow::CaptureResult capture = flow::captureWindow(targetHwnd_);
     if (!capture.ok) {
-        snapshot.error = capture.error;
-        return snapshot;
+        if (!reconnectRenderer(300000, &snapshot.error)) return snapshot;
+        capture = flow::captureWindow(targetHwnd_);
+        if (!capture.ok) {
+            snapshot.error = capture.error;
+            return snapshot;
+        }
     }
     flow::OcrRunResult result = ocr_.recognize(capture.image);
     if (!result.ok) {
@@ -214,6 +217,57 @@ Controller::Snapshot Controller::scan() {
         });
     }
     return snapshot;
+}
+
+bool Controller::reconnectRenderer(int timeoutMs, QString *error) {
+    emitEvent("renderer_wait", {
+            {"rootHwnd", flow::hwndToString(rootHwnd_)},
+            {"targetHwnd", flow::hwndToString(targetHwnd_)},
+            {"timeoutMs", timeoutMs}
+    });
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max(1, timeoutMs));
+    QString lastError = "未发现 Chrome_RenderWidgetHostHWND";
+    while (!stopRequested_ && std::chrono::steady_clock::now() < deadline) {
+        flow::WindowFilter filter;
+        filter.processName = "WeChatAppEx";
+        filter.title = "历史大乱斗";
+        filter.exactTitle = true;
+        const QVector<flow::WindowInfo> roots = flow::enumerateTopLevelWindows(filter);
+        if (roots.size() == 1) {
+            const QVector<flow::WindowInfo> renderers = flow::findDescendantsByClass(
+                    roots.first().hwnd, "Chrome_RenderWidgetHostHWND");
+            if (renderers.size() == 1 && renderers.first().visible) {
+                const flow::CaptureResult probe = flow::captureWindow(renderers.first().hwnd);
+                if (probe.ok) {
+                    rootHwnd_ = roots.first().hwnd;
+                    targetHwnd_ = renderers.first().hwnd;
+                    clientWidth_ = probe.image.cols;
+                    clientHeight_ = probe.image.rows;
+                    emitEvent("renderer_reconnected", {
+                            {"rootHwnd", flow::hwndToString(rootHwnd_)},
+                            {"targetHwnd", flow::hwndToString(targetHwnd_)},
+                            {"width", clientWidth_},
+                            {"height", clientHeight_}
+                    });
+                    return true;
+                }
+                lastError = probe.error;
+            } else if (renderers.size() > 1) {
+                lastError = "发现多个 Chrome_RenderWidgetHostHWND，暂不自动选择";
+            }
+        } else if (roots.isEmpty()) {
+            lastError = "未找到“历史大乱斗”窗口";
+        } else {
+            lastError = "找到多个“历史大乱斗”窗口";
+        }
+        pauseMs(600);
+    }
+    if (error) {
+        *error = stopRequested_ ? "收到停止请求" :
+                 QString("等待渲染窗口恢复超时：%1").arg(lastError);
+    }
+    return false;
 }
 
 bool Controller::waitFor(const std::function<bool(const Snapshot &)> &predicate,
@@ -672,11 +726,13 @@ bool Controller::repeatActionUntil(
         const std::function<bool(const Snapshot &)> &predicate,
         int timeoutMs, int retryIntervalMs, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(std::max(1, timeoutMs));
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::max(1, timeoutMs));
     retryIntervalMs = std::max(180, retryIntervalMs);
     QString lastError;
     int attempts = 0;
+    std::chrono::steady_clock::time_point poolLoadingSince;
+    bool poolLoadingAnnounced = false;
 
     while (!stopRequested_ && std::chrono::steady_clock::now() < deadline) {
         if (gameRestartRequired_) {
@@ -700,6 +756,61 @@ bool Controller::repeatActionUntil(
             current = scan();
             continue;
         }
+
+        // The game shell can become interactive before its card pool has
+        // finished loading.  A remembered button coordinate is unsafe in
+        // this state: repeatedly clicking it can hit a reward/ad button once
+        // the layout changes.  Loading time therefore pauses the normal
+        // action timeout and never sends input, with a separate hard limit so
+        // a permanently stalled server still recovers through the caller.
+        bool candidateContentVisible = false;
+        const int candidateTop = qRound(415 * current.height / 780.0);
+        const int candidateBottom = qRound(718 * current.height / 780.0);
+        for (const flow::OcrToken &token: current.tokens) {
+            if (!normalized(token.text).isEmpty() && token.center.y() >= candidateTop &&
+                token.center.y() <= candidateBottom) {
+                candidateContentVisible = true;
+                break;
+            }
+        }
+        QString loadingFaction;
+        int loadingStroke = 0;
+        const bool choosingFromPool = contains(current, "请选择1位人才点击入朝");
+        const bool incompletePool = choosingFromPool &&
+                (!parseBucket(current, &loadingFaction, &loadingStroke) ||
+                 !candidateContentVisible);
+        const bool poolLoading = label != "返回首页" &&
+                classify(current) == PageKind::Game &&
+                (contains(current, "卡池加载中") || contains(current, "加载中") ||
+                 incompletePool);
+        if (poolLoading) {
+            constexpr int kPoolLoadingPollMs = 450;
+            constexpr int kPoolLoadingLimitMs = 180000;
+            const auto now = std::chrono::steady_clock::now();
+            if (poolLoadingSince == std::chrono::steady_clock::time_point()) {
+                poolLoadingSince = now;
+            }
+            if (!poolLoadingAnnounced) {
+                emitEvent("pool_loading_wait", {{"label", label}});
+                poolLoadingAnnounced = true;
+            }
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now - poolLoadingSince).count() >= kPoolLoadingLimitMs) {
+                if (snapshot) *snapshot = std::move(current);
+                if (error) *error = "卡池加载超过180秒";
+                return false;
+            }
+            // OCR itself also takes time, so extending by only the sleep
+            // interval still lets the normal action deadline expire.  Reset
+            // it while loading and grant the action its full timeout once
+            // the pool becomes ready.
+            deadline = now + std::chrono::milliseconds(std::max(1, timeoutMs));
+            lastError = "等待卡池加载";
+            pauseMs(kPoolLoadingPollMs);
+            current = scan();
+            continue;
+        }
+        poolLoadingSince = std::chrono::steady_clock::time_point();
 
         QString actionError;
         const bool sent = action(current, &actionError);
@@ -842,15 +953,33 @@ bool Controller::enterNormalMode(Snapshot *snapshot, QString *error) {
 
 bool Controller::startFirstDraw(Snapshot *snapshot, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
-    if (!clickTextUntil(
+    if (!repeatActionUntil(
                 &current, "抽",
+                [this](const Snapshot &page, QString *actionError) {
+                    // Never use the remembered draw coordinate.  While the
+                    // pool is incomplete the same point can belong to a
+                    // reroll/reward control after the layout changes.
+                    if (const flow::OcrToken *draw = findText(page, "抽", 175, 270, true)) {
+                        return clickPoint(draw->center, "抽", actionError);
+                    }
+                    if (actionError) *actionError = "当前页面未显示可点击的抽签按钮";
+                    return false;
+                },
                 [this](const Snapshot &page) {
                     QString faction;
                     int stroke = 0;
-                    return contains(page, "请选择1位人才点击入朝") &&
-                           parseBucket(page, &faction, &stroke);
+                    if (!contains(page, "请选择1位人才点击入朝") ||
+                        !parseBucket(page, &faction, &stroke)) return false;
+                    const int candidateTop = qRound(415 * page.height / 780.0);
+                    const int candidateBottom = qRound(718 * page.height / 780.0);
+                    for (const flow::OcrToken &token: page.tokens) {
+                        if (!normalized(token.text).isEmpty() &&
+                            token.center.y() >= candidateTop &&
+                            token.center.y() <= candidateBottom) return true;
+                    }
+                    return false;
                 },
-                27000, 2400, error, 175, 270, true)) return false;
+                27000, 2400, error)) return false;
     if (snapshot) *snapshot = std::move(current);
     return true;
 }
@@ -1294,14 +1423,17 @@ bool Controller::performReroll(DecisionType type, Snapshot *snapshot, QString *e
         if (error) *error = "重转前无法确认当前阵营和笔画";
         return false;
     }
-    const cv::Mat before = current.image.clone();
     const QString button = type == DecisionType::RerollFaction ? "只转阵营" : "只转笔画";
-    const auto rerollCompleted = [this, &before](const Snapshot &page) {
+    const auto rerollCompleted = [this, previousFaction, previousStroke](const Snapshot &page) {
         QString faction;
         int stroke = 0;
-        return contains(page, "请选择1位人才点击入朝") &&
-               parseBucket(page, &faction, &stroke) &&
-               !contains(page, "免费重转1次") && imagesDiffer(before, page.image);
+        if (!contains(page, "请选择1位人才点击入朝") ||
+            !parseBucket(page, &faction, &stroke)) return false;
+        const bool bucketChanged = faction != previousFaction || stroke != previousStroke;
+        const bool rewardConsumed = contains(page, "免费重转已用完") ||
+                (!contains(page, "免费重转1次") &&
+                 (contains(page, "分享给好友") || contains(page, "观看广告")));
+        return bucketChanged || rewardConsumed;
     };
     if (!repeatActionUntil(
                 &current, button,
@@ -1427,6 +1559,24 @@ bool Controller::playAgain(Snapshot *snapshot, QString *error) {
 
 Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *error) {
     Snapshot current = snapshot ? *snapshot : scan();
+    const auto restartAfterActionFailure =
+            [this, &current, error](const QString &action, const QString &failure) {
+        if (stopRequested_ || advertisementDetected_) return false;
+        QString restartError;
+        if (!restartFromGame(&current, &restartError)) {
+            if (error) {
+                *error = QString("%1；自动放弃当前局也失败：%2").arg(failure, restartError);
+            }
+            return false;
+        }
+        emitEvent("action_failure_restarted", {
+                {"action", action},
+                {"reason", failure},
+                {"game", gamesStarted_},
+                {"slots", slotsJson(slots_)}
+        });
+        return true;
+    };
     while (!stopRequested_) {
         if (gameRestartRequired_) {
             if (!restartInvalidatedGame(&current, error)) return GameOutcome::Fatal;
@@ -1470,6 +1620,11 @@ Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *err
                     if (snapshot) *snapshot = std::move(current);
                     return GameOutcome::Restarted;
                 }
+                const QString failure = error ? *error : "重转失败";
+                if (restartAfterActionFailure("重转", failure)) {
+                    if (snapshot) *snapshot = std::move(current);
+                    return GameOutcome::Restarted;
+                }
                 if (snapshot) *snapshot = std::move(current);
                 return GameOutcome::Fatal;
             }
@@ -1478,6 +1633,11 @@ Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *err
         const HeroPickOutcome pickOutcome = findAndPickHero(decision, &current, error);
         if (pickOutcome == HeroPickOutcome::Fatal) {
             if (gameRestartRequired_ && restartInvalidatedGame(&current, error)) {
+                if (snapshot) *snapshot = std::move(current);
+                return GameOutcome::Restarted;
+            }
+            const QString failure = error ? *error : "选人失败";
+            if (restartAfterActionFailure("选人", failure)) {
                 if (snapshot) *snapshot = std::move(current);
                 return GameOutcome::Restarted;
             }
@@ -1490,6 +1650,11 @@ Controller::GameOutcome Controller::playOneGame(Snapshot *snapshot, QString *err
         if (slots_.count(QString()) == 0) continue;
         if (!drawNext(&current, error)) {
             if (gameRestartRequired_ && restartInvalidatedGame(&current, error)) {
+                if (snapshot) *snapshot = std::move(current);
+                return GameOutcome::Restarted;
+            }
+            const QString failure = error ? *error : "抽下一签失败";
+            if (restartAfterActionFailure("抽下一签", failure)) {
                 if (snapshot) *snapshot = std::move(current);
                 return GameOutcome::Restarted;
             }
@@ -1546,6 +1711,26 @@ AutomationResult Controller::run() {
         ++gamesStarted_;
         emitEvent("game_started", {{"game", gamesStarted_}});
         if (!startFirstDraw(&current, &error)) {
+            if (gameRestartRequired_ && restartInvalidatedGame(&current, &error)) {
+                --gamesStarted_;
+                continue;
+            }
+            const QString failure = error;
+            if (!stopRequested_ && !advertisementDetected_) {
+                QString restartError;
+                if (restartFromGame(&current, &restartError)) {
+                    emitEvent("action_failure_restarted", {
+                            {"action", "首抽"},
+                            {"reason", failure},
+                            {"game", gamesStarted_},
+                            {"slots", slotsJson(slots_)}
+                    });
+                    --gamesStarted_;
+                    continue;
+                }
+                error = QString("%1；自动放弃当前局也失败：%2")
+                        .arg(failure, restartError);
+            }
             result.error = error;
             saveFailure(error, &current);
             return result;
@@ -1693,6 +1878,15 @@ void Controller::emitConciseEvent(const QString &event, const QJsonObject &detai
                 .arg(details.value("elapsedMs").toVariant().toLongLong());
     } else if (event == "advertisement_state_reset") {
         output = "广告关闭后当前对局状态已失效：放弃本局并自动重开。\n";
+    } else if (event == "action_failure_restarted") {
+        output = QString("操作“%1”未能稳定确认：已放弃当前局并自动进入下一局；任务继续。\n")
+                .arg(details.value("action").toString());
+    } else if (event == "pool_loading_wait") {
+        output = "卡池仍在加载：暂停点击并等待，不重复操作。\n";
+    } else if (event == "renderer_wait") {
+        output = "微信渲染窗口暂不可用：暂停所有操作并等待恢复。\n";
+    } else if (event == "renderer_reconnected") {
+        output = "微信渲染窗口已恢复：重新绑定句柄并继续任务。\n";
     } else if (event == "result_retry") {
         const bool achieved = details.value("achieved").toBool();
         output = QString("[第 %1 局结算] 是否继续：是；原因：%2\n")
