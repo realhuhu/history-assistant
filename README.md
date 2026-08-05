@@ -21,6 +21,12 @@
 - 每个完整结算页面都会截图保存到 `output/`；可在界面勾选无限循环，让程序在命中千秋万代后继续运行。
 - `history_ui.exe` 提供 Level 下拉框、无限循环复选框、开始/结束按钮和日志区；`auto_history.exe` 适合脚本运行。
 
+## 运行效果
+
+![Level 2 自动运行命中千秋万代的示例](docs/assets/auto_history-success-example.png)
+
+> Level 2 自动运行示例：第 138 局完成六人阵容并命中“千秋万代”，结算截图自动保存到 `output/`。
+
 ## 运行演示
 
 <video src="docs/assets/auto_history-demo.mp4" controls preload="metadata" poster="docs/assets/auto_history-demo-poster.png" width="900">
